@@ -6,6 +6,7 @@ import {
   extractJsonString,
   extractJsonWith,
   LlmJsonExtractError,
+  type StandardSchemaV1,
 } from "../src/index.js";
 
 describe("extractJsonString", () => {
@@ -963,5 +964,168 @@ describe("prose and truncation around the answer", () => {
     const start = performance.now();
     extractJsonCandidates(text, { tryBareJson: false });
     expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("scans many unclosed opening tag prefixes in linear time (no ReDoS)", () => {
+    const text = "<result ".repeat(20_000);
+    const start = performance.now();
+    expect(extractJsonCandidates(text, { tryCodeFence: false, tryBareJson: false })).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("ignores prose mentions and self-closing tags before a real tag match", () => {
+    const mentioned =
+      'Example {"wrong": true}. I will use <result> tags:\n<result>{"right": true}</result>';
+    expect(extractJson(mentioned)).toEqual({ right: true });
+
+    const withClosingInsideString =
+      'I will use <result> tags:\n<result>{"msg": "literal </result> inside"}</result>';
+    expect(extractJson(withClosingInsideString)).toEqual({ msg: "literal </result> inside" });
+
+    const selfClosing = 'Empty: <result /> then <result>{"right": true}</result>';
+    expect(extractJsonCandidates(selfClosing, { tryBareJson: false })).toEqual(['{"right": true}']);
+    expect(extractJson(selfClosing)).toEqual({ right: true });
+
+    const unclosedWithBalancedPrefix =
+      'Use <result>{} as format, then <result>{"real": 1}</result>';
+    expect(extractJsonCandidates(unclosedWithBalancedPrefix, { tryBareJson: false })).toEqual([
+      '{"real": 1}',
+    ]);
+    expect(extractJson(unclosedWithBalancedPrefix)).toEqual({ real: 1 });
+  });
+
+  it("does not let an unclosed multiline string in a tag swallow a later tag", () => {
+    const text = '<result>"unclosed string\n</result>\n<result>{"a":1}</result>';
+    expect(extractJson(text, { tryBareJson: false })).toEqual({ a: 1 });
+  });
+
+  it("handles non-ASCII and symbol bracketed prose without hiding later JSON", () => {
+    expect(extractJson('[思考中]\n{"a": 1}')).toEqual({ a: 1 });
+    expect(extractJson('[참고] {"a": 1}')).toEqual({ a: 1 });
+    expect(extractJson('[✓] done\n{"a": 1}')).toEqual({ a: 1 });
+    expect(extractJson('[...]\n{"a": 1}')).toEqual({ a: 1 });
+  });
+
+  it("handles jsonc/json5/4-backtick fences and ignores non-JSON fences cleanly", () => {
+    const withPython = '```python\nx = 1\n```\nHello world\n```json\n{"a": 1}\n```';
+    expect(extractJsonCandidates(withPython, { tryBareJson: false })).toEqual(['{"a": 1}']);
+
+    const jsonc = '```jsonc\n{"a": 1 /* comment */}\n```';
+    expect(extractJson(jsonc, { tryBareJson: false })).toEqual({ a: 1 });
+
+    const json5 = "```json5\n{a: 1,}\n```";
+    expect(extractJson(json5, { tryBareJson: false })).toEqual({ a: 1 });
+
+    const fourTicks = '````json\n{"md": "hello\\n```\\ncode\\n```"}\n````';
+    expect(extractJson(fourTicks, { tryBareJson: false })).toEqual({
+      md: "hello\n```\ncode\n```",
+    });
+
+    const fourTicksLiteralNewline = '````json\n{"md": "hello\n```\ncode\n```"}\n````';
+    expect(extractJson(fourTicksLiteralNewline, { tryBareJson: false })).toEqual({
+      md: "hello\n```\ncode\n```",
+    });
+  });
+
+  it("detects truncated code fences even after an earlier example fence", () => {
+    const text =
+      'Example:\n```json\n{"score": 0}\n```\nAnswer:\n```json\n{"score": 8, "reason": "cut off';
+    expect(() => extractJson(text)).toThrow(
+      expect.objectContaining({
+        stage: "extract",
+        truncated: true,
+        extracted: '{"score": 8, "reason": "cut off',
+      }),
+    );
+    expect(extractJson(text, allowTruncated)).toEqual({ score: 8, reason: "cut off" });
+    expect(extractJson(text, { ...allowTruncated, tryBareJson: false })).toEqual({
+      score: 8,
+      reason: "cut off",
+    });
+  });
+
+  it("uses complete JSON in an unclosed fence when closing backticks were eaten by a stop sequence", () => {
+    const text = 'Here you go:\n```json\n{"ok": true}\n';
+    expect(extractJson(text, { tryBareJson: false })).toEqual({ ok: true });
+  });
+
+  it("reports validate stage in extractJsonWith when an earlier candidate failed to parse", () => {
+    const text = '<result>{"ok": false}</result>\n<result>not json {</result>';
+    const Schema = z.object({ ok: z.literal(true) });
+    expect(() => extractJsonWith(text, Schema)).toThrow(
+      expect.objectContaining({
+        stage: "validate",
+        extracted: '{"ok": false}',
+      }),
+    );
+  });
+
+  it("accepts Standard Schema v1 validators directly (valibot / arktype style)", () => {
+    const valibotLike: StandardSchemaV1<{ name: string; count: number }> = {
+      "~standard": {
+        version: 1,
+        vendor: "valibot",
+        validate(value) {
+          if (
+            typeof value === "object" &&
+            value !== null &&
+            "name" in value &&
+            typeof value.name === "string" &&
+            "count" in value &&
+            typeof value.count === "number"
+          ) {
+            return { value: { name: value.name, count: value.count } };
+          }
+          return { issues: [{ message: "Expected object", path: [{ key: "count" }] }] };
+        },
+      },
+    };
+    const parsed: { name: string; count: number } = extractJsonWith(
+      '<result>{"name": "apple", "count": 3}</result>',
+      valibotLike,
+    );
+    expect(parsed).toEqual({ name: "apple", count: 3 });
+
+    // Callable schema like ArkType: must use `~standard.validate`, not the raw function call.
+    const arktypeLike: ((v: unknown) => unknown) & StandardSchemaV1<{ ok: true }> = Object.assign(
+      (v: unknown) => v,
+      {
+        "~standard": {
+          version: 1 as const,
+          vendor: "arktype",
+          validate(value: unknown) {
+            if (typeof value === "object" && value !== null && "ok" in value && value.ok === true) {
+              return { value: { ok: true as const } };
+            }
+            return { issues: [{ message: "must be true", path: ["ok"] }] };
+          },
+        },
+      },
+    );
+    expect(extractJsonWith('{"ok": false} {"ok": true}', arktypeLike)).toEqual({ ok: true });
+    expect(() => extractJsonWith('{"ok": false}', arktypeLike)).toThrow(
+      expect.objectContaining({
+        stage: "validate",
+        message: expect.stringContaining("ok: must be true"),
+      }),
+    );
+
+    const asyncSchema: StandardSchemaV1<unknown> = {
+      "~standard": {
+        version: 1,
+        vendor: "async-test",
+        validate: async (value) => ({ value }),
+      },
+    };
+    expect(() => extractJsonWith('{"a": 1}', asyncSchema)).toThrow(TypeError);
+  });
+
+  it("does not pollute Object.prototype when extracting __proto__ or constructor keys", () => {
+    const payload =
+      '<result>{"__proto__": {"polluted": true}, "constructor": {"prototype": {"polluted2": 1}}}</result>';
+    const parsed = extractJson(payload) as Record<string, unknown>;
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(true);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted2).toBeUndefined();
   });
 });

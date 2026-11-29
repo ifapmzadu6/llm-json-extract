@@ -40,9 +40,10 @@ describe("parseCliArgs", () => {
     );
   });
 
-  it("treats a positional as the input file, and '-' as stdin", () => {
+  it("treats a positional as the input file, '-' as stdin, and supports '--'", () => {
     expect(parseCliArgs(["response.txt"])).toEqual(args({ file: "response.txt" }));
     expect(parseCliArgs(["-"])).toEqual(args({ file: "-" }));
+    expect(parseCliArgs(["--", "-response.txt"])).toEqual(args({ file: "-response.txt" }));
   });
 
   it("rejects bad usage", () => {

@@ -165,4 +165,59 @@ describe("jsonrepair-compatible quote handling", () => {
     expect(() => repairJson('{"a":1}\nHope this helps!')).toThrow(SyntaxError);
     expect(() => repairJson('Note\n{"a":1}')).toThrow(SyntaxError);
   });
+
+  it("repairs numbers with leading plus signs and leading decimal points", () => {
+    expect(JSON.parse(repairJson('{"delta": +42, "pos": +.5, "frac": .5, "neg": -.5}'))).toEqual({
+      delta: 42,
+      pos: 0.5,
+      frac: 0.5,
+      neg: -0.5,
+    });
+    expect(JSON.parse(repairJson('{"code": +0123, "ver": .5.1}'))).toEqual({
+      code: "+0123",
+      ver: ".5.1",
+    });
+  });
+
+  it("keeps '+' and parentheses inside unquoted values while preserving function wrappers", () => {
+    expect(
+      JSON.parse(
+        repairJson("{url: https://example.com/a+b, note: say hello (world), id: ObjectId(abc)}"),
+      ),
+    ).toEqual({
+      url: "https://example.com/a+b",
+      note: "say hello (world)",
+      id: "abc",
+    });
+  });
+
+  it("treats unescaped quotes around digits inside strings as content", () => {
+    expect(JSON.parse(repairJson('{"text": "version "2" released", "ok": true}'))).toEqual({
+      text: 'version "2" released',
+      ok: true,
+    });
+    expect(JSON.parse(repairJson('{"text": "She is "100%" sure"}'))).toEqual({
+      text: 'She is "100%" sure',
+    });
+  });
+
+  it("caches closing-quote boundary checks across shared comments in linear time", () => {
+    const cases = [
+      `{"a":"${'"/*'.repeat(5_000)}*/${"a".repeat(20_000)}"}`,
+      `{"a":"${'"//'.repeat(5_000)}\n${"a".repeat(20_000)}"}`,
+      `{"a":"${'" /*'.repeat(5_000)}*/ ${"a".repeat(20_000)}"}`,
+      `{"a":"${'"/*'.repeat(300)}*/${"a".repeat(100_000)}"}`,
+    ];
+    for (const body of cases) {
+      const start = performance.now();
+      expect(() => JSON.parse(repairJson(body))).not.toThrow();
+      expect(performance.now() - start).toBeLessThan(1_000);
+    }
+  });
+
+  it("caps nesting depth cleanly with SyntaxError instead of blowing the call stack", () => {
+    expect(() => repairJson("[".repeat(5_000))).toThrow(SyntaxError);
+    expect(() => repairJson('{"a":'.repeat(5_000))).toThrow(SyntaxError);
+    expect(() => repairJson(`${"a(".repeat(5_000)}1${")".repeat(5_000)}`)).toThrow(SyntaxError);
+  });
 });

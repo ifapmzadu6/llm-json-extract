@@ -73,10 +73,18 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     tags: [],
     file: null,
   };
+  let afterDoubleDash = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === undefined) break;
-    if (arg === "-h" || arg === "--help") {
+    if (afterDoubleDash) {
+      if (args.file !== null) throw new CliUsageError("only one input file may be given");
+      args.file = arg;
+      continue;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+    } else if (arg === "-h" || arg === "--help") {
       args.help = true;
     } else if (arg === "-V" || arg === "--version") {
       args.version = true;
@@ -171,9 +179,9 @@ function readVersion(): string {
 
 async function readStdin(): Promise<string> {
   process.stdin.setEncoding("utf8");
-  let buffer = "";
-  for await (const chunk of process.stdin) buffer += chunk;
-  return buffer;
+  const chunks: string[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as string);
+  return chunks.join("");
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {

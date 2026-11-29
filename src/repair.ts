@@ -13,17 +13,18 @@ const QUOTE_FAMILY_INDEX: ReadonlyMap<ReadonlySet<string>, number> = new Map([
   [DOUBLE_QUOTES, 2],
   [SINGLE_QUOTES, 3],
 ]);
-const ESCAPE_CHARACTERS: Readonly<Record<string, string>> = {
-  '"': '"',
-  "'": "'",
-  "/": "/",
-  "\\": "\\",
-  b: "\b",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
-};
+const ESCAPE_CHARACTERS: ReadonlyMap<string, string> = new Map([
+  ['"', '"'],
+  ["'", "'"],
+  ["/", "/"],
+  ["\\", "\\"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+]);
+const MAX_NESTING_DEPTH = 2048;
 const KEYWORDS: ReadonlyArray<readonly [string, string]> = [
   ["false", "false"],
   ["null", "null"],
@@ -94,17 +95,28 @@ export function isWordApostrophe(input: string, index: number): boolean {
 
 class JsonRepairParser {
   private pendingArraySplit = false;
+  private functionCallDepth = 0;
+  private depth = 0;
   /** Strings closed at end of input rather than by a quote (truncation). */
   private unterminatedStrings = 0;
   private position = 0;
   private significantIndices: Uint32Array | undefined;
   private significantScanWork = 0;
+  private closingBoundaryCache: Map<number, boolean> | undefined;
+  private boundaryScanWork = 0;
   private closingQuoteSearches: ({ start: number; end: number } | undefined)[] | undefined;
 
   constructor(
     private readonly input: string,
     private readonly requireCompleteDelimiters = false,
   ) {}
+
+  private enterNesting(): void {
+    this.depth++;
+    if (this.depth > MAX_NESTING_DEPTH) {
+      throw this.syntaxError("Maximum nesting depth exceeded");
+    }
+  }
 
   private missingCloser(closer: string): void {
     if (this.requireCompleteDelimiters) throw this.syntaxError(`Missing closing ${closer}`);
@@ -196,89 +208,116 @@ class JsonRepairParser {
   }
 
   private parseObject(): string {
-    this.position++;
-    const entries: string[] = [];
+    this.enterNesting();
+    try {
+      this.position++;
+      const entries: string[] = [];
 
-    while (true) {
-      this.skipIgnorable();
-      if (entries.length === 0 && this.peek() === ",") {
-        this.position++;
+      while (true) {
         this.skipIgnorable();
-      }
+        if (entries.length === 0 && this.peek() === ",") {
+          this.position++;
+          this.skipIgnorable();
+        }
 
-      if (this.peek() === "}") {
-        this.position++;
-        break;
-      }
-      // Let the parent consume a mismatched closer; this synthesizes the
-      // missing `}` without losing the parent's delimiter.
-      if (this.peek() === "]" || this.atEnd()) {
-        this.missingCloser("}");
-        break;
-      }
-      if (this.skipEllipsis()) continue;
+        if (this.peek() === "}") {
+          this.position++;
+          break;
+        }
+        // Let the parent consume a mismatched closer; this synthesizes the
+        // missing `}` without losing the parent's delimiter.
+        if (this.peek() === "]" || this.atEnd()) {
+          this.missingCloser("}");
+          break;
+        }
+        if (this.skipEllipsis()) continue;
 
-      const unterminatedBeforeKey = this.unterminatedStrings;
-      const key = this.parseObjectKey();
-      // A key missing its end quote was cut off, like a key at end of input.
-      const truncatedKey = this.unterminatedStrings > unterminatedBeforeKey;
-      this.skipIgnorable();
-      const hasColon = this.peek() === ":";
-      if (hasColon) this.position++;
-      this.skipIgnorable();
-      const missingColonBeforeKeyword = !hasColon && this.isKeywordAt(this.position);
+        const unterminatedBeforeKey = this.unterminatedStrings;
+        const key = this.parseObjectKey();
+        // A key missing its end quote was cut off, like a key at end of input.
+        const truncatedKey = this.unterminatedStrings > unterminatedBeforeKey;
+        this.skipIgnorable();
+        const hasColon = this.peek() === ":";
+        if (hasColon) this.position++;
+        this.skipIgnorable();
+        const missingColonBeforeKeyword = !hasColon && this.isKeywordAt(this.position);
 
-      let value: string;
-      const next = this.peek();
-      if (next === undefined || next === "," || next === "}" || next === "]") {
-        // A present colon with no value, or a truncated `key:` or `key`, is
-        // best represented by null rather than dropping the key entirely.
-        if (!hasColon && next !== undefined && !truncatedKey) {
+        let value: string;
+        const next = this.peek();
+        if (next === undefined || next === "," || next === "}" || next === "]") {
+          // A present colon with no value, or a truncated `key:` or `key`, is
+          // best represented by null rather than dropping the key entirely.
+          if (!hasColon && next !== undefined && !truncatedKey) {
+            throw this.syntaxError("Expected ':' after object key");
+          }
+          value = "null";
+        } else if (
+          !hasColon &&
+          !this.canStartValueAt(this.position) &&
+          !this.startsEscapedString()
+        ) {
+          throw this.syntaxError("Expected ':' after object key");
+        } else {
+          value = this.parseValue();
+        }
+        entries.push(`${key}:${value}`);
+
+        this.skipIgnorable();
+        if (missingColonBeforeKeyword && this.peek() === ",") {
           throw this.syntaxError("Expected ':' after object key");
         }
-        value = "null";
-      } else if (!hasColon && !this.canStartValueAt(this.position) && !this.startsEscapedString()) {
-        throw this.syntaxError("Expected ':' after object key");
-      } else {
-        value = this.parseValue();
+        if (this.pendingArraySplit) {
+          throw this.syntaxError("Unexpected array separator in object value");
+        }
+        if (this.peek() === ",") {
+          this.position++;
+          continue;
+        }
+        if (this.peek() === "}") {
+          this.position++;
+          break;
+        }
+        if (this.peek() === "]" || this.atEnd()) {
+          this.missingCloser("}");
+          break;
+        }
+        // Otherwise the comma was omitted; the next loop parses the next key.
       }
-      entries.push(`${key}:${value}`);
 
-      this.skipIgnorable();
-      if (missingColonBeforeKeyword && this.peek() === ",") {
-        throw this.syntaxError("Expected ':' after object key");
-      }
-      if (this.pendingArraySplit) {
-        throw this.syntaxError("Unexpected array separator in object value");
-      }
-      if (this.peek() === ",") {
-        this.position++;
-        continue;
-      }
-      if (this.peek() === "}") {
-        this.position++;
-        break;
-      }
-      if (this.peek() === "]" || this.atEnd()) {
-        this.missingCloser("}");
-        break;
-      }
-      // Otherwise the comma was omitted; the next loop parses the next key.
+      return `{${entries.join(",")}}`;
+    } finally {
+      this.depth--;
     }
-
-    return `{${entries.join(",")}}`;
   }
 
   private parseArray(): string {
-    this.position++;
-    const values: string[] = [];
+    this.enterNesting();
+    try {
+      this.position++;
+      const values: string[] = [];
 
-    while (true) {
-      this.skipIgnorable();
-      if (values.length === 0 && this.peek() === ",") {
-        this.position++;
+      while (true) {
         this.skipIgnorable();
-        if (this.peek() === ",") {
+        if (values.length === 0 && this.peek() === ",") {
+          this.position++;
+          this.skipIgnorable();
+          if (this.peek() === ",") {
+            const checkpoint = this.position;
+            this.position++;
+            this.skipIgnorable();
+            if (this.peek() === "]") {
+              this.position++;
+              break;
+            }
+            this.position = checkpoint;
+            this.pendingArraySplit = true;
+            this.missingCloser("]");
+            break;
+          }
+        } else if (values.length > 0 && this.peek() === ",") {
+          // jsonrepair 3.15 accepts one extra comma immediately before the
+          // closing bracket (for example `[1, 2,,]`). Keep that compatibility
+          // without accepting empty array elements in the middle.
           const checkpoint = this.position;
           this.position++;
           this.skipIgnorable();
@@ -291,53 +330,40 @@ class JsonRepairParser {
           this.missingCloser("]");
           break;
         }
-      } else if (values.length > 0 && this.peek() === ",") {
-        // jsonrepair 3.15 accepts one extra comma immediately before the
-        // closing bracket (for example `[1, 2,,]`). Keep that compatibility
-        // without accepting empty array elements in the middle.
-        const checkpoint = this.position;
-        this.position++;
-        this.skipIgnorable();
+
         if (this.peek() === "]") {
           this.position++;
           break;
         }
-        this.position = checkpoint;
-        this.pendingArraySplit = true;
-        this.missingCloser("]");
-        break;
+        // Synthesize a missing `]`, leaving `}` for the containing object.
+        if (this.peek() === "}" || this.atEnd()) {
+          this.missingCloser("]");
+          break;
+        }
+        if (this.skipEllipsis()) continue;
+
+        values.push(this.parseValue());
+        this.skipIgnorable();
+        if (this.peek() === ",") {
+          this.pendingArraySplit = false;
+          this.position++;
+          continue;
+        }
+        if (this.peek() === "]") {
+          this.position++;
+          break;
+        }
+        if (this.peek() === "}" || this.atEnd()) {
+          this.missingCloser("]");
+          break;
+        }
+        // Otherwise the comma was omitted; parse another value.
       }
 
-      if (this.peek() === "]") {
-        this.position++;
-        break;
-      }
-      // Synthesize a missing `]`, leaving `}` for the containing object.
-      if (this.peek() === "}" || this.atEnd()) {
-        this.missingCloser("]");
-        break;
-      }
-      if (this.skipEllipsis()) continue;
-
-      values.push(this.parseValue());
-      this.skipIgnorable();
-      if (this.peek() === ",") {
-        this.pendingArraySplit = false;
-        this.position++;
-        continue;
-      }
-      if (this.peek() === "]") {
-        this.position++;
-        break;
-      }
-      if (this.peek() === "}" || this.atEnd()) {
-        this.missingCloser("]");
-        break;
-      }
-      // Otherwise the comma was omitted; parse another value.
+      return `[${values.join(",")}]`;
+    } finally {
+      this.depth--;
     }
-
-    return `[${values.join(",")}]`;
   }
 
   private parseObjectKey(): string {
@@ -461,7 +487,6 @@ class JsonRepairParser {
     if (cached !== undefined && start >= cached.start && start <= cached.end) {
       return cached.end < this.input.length;
     }
-    const boundaryCache = new Map<number, boolean>();
     let end = this.input.length;
     for (let index = start; index < this.input.length; index++) {
       const char = this.input[index];
@@ -469,7 +494,7 @@ class JsonRepairParser {
         const entity = matchHtmlEntity(this.input, index);
         if (entity !== null) {
           if (quoteFamily.has(entity.char)) {
-            if (this.isLikelyClosingQuoteAfter(index + entity.length, false, boundaryCache)) {
+            if (this.isLikelyClosingQuoteAfter(index + entity.length, false)) {
               end = index;
               break;
             }
@@ -480,7 +505,7 @@ class JsonRepairParser {
       }
       const quotePosition = escapedBoundary && char === "\\" ? index + 1 : index;
       if (quoteFamily.has(this.input[quotePosition] ?? "")) {
-        if (this.isLikelyClosingQuoteAfter(quotePosition + 1, false, boundaryCache)) {
+        if (this.isLikelyClosingQuoteAfter(quotePosition + 1, false)) {
           end = quotePosition;
           break;
         }
@@ -517,7 +542,7 @@ class JsonRepairParser {
     const escaped = this.peek();
     if (escaped === undefined) return "";
 
-    const value = ESCAPE_CHARACTERS[escaped];
+    const value = ESCAPE_CHARACTERS.get(escaped);
     if (value !== undefined) {
       this.position++;
       return value;
@@ -570,16 +595,18 @@ class JsonRepairParser {
     const start = this.position;
     let cursor = start;
 
-    if (this.input[cursor] === "-") {
+    const leadingPlus = this.input[cursor] === "+";
+    if (leadingPlus || this.input[cursor] === "-") {
       cursor++;
-      const afterMinus = this.input[cursor];
-      if (afterMinus === undefined || isValueBoundary(afterMinus)) {
+      const afterSign = this.input[cursor];
+      if (!leadingPlus && (afterSign === undefined || isValueBoundary(afterSign))) {
         this.position = cursor;
         return "-0";
       }
     }
 
-    if (!isDigit(this.input[cursor])) return null;
+    const hasLeadingDot = this.input[cursor] === "." && isDigit(this.input[cursor + 1]);
+    if (!hasLeadingDot && !isDigit(this.input[cursor])) return null;
     while (isDigit(this.input[cursor])) cursor++;
 
     if (this.input[cursor] === ".") {
@@ -619,9 +646,11 @@ class JsonRepairParser {
     const raw = this.input.slice(start, cursor);
     this.position = cursor;
 
-    if (/^-?0\d/.test(raw)) return JSON.stringify(raw);
+    if (/^[+-]?0\d/.test(raw)) return JSON.stringify(raw);
 
-    let repaired = raw;
+    let repaired = leadingPlus ? raw.slice(1) : raw;
+    if (repaired.startsWith(".")) repaired = `0${repaired}`;
+    else if (repaired.startsWith("-.")) repaired = `-0.${repaired.slice(2)}`;
     if (/\.([eE])/.test(repaired)) repaired = repaired.replace(".", ".0");
     else if (repaired.endsWith(".")) repaired += "0";
     if (/[eE][+-]?$/.test(repaired)) repaired += "0";
@@ -632,7 +661,14 @@ class JsonRepairParser {
     const start = this.position;
     while (!this.atEnd()) {
       const char = this.peek();
-      if (char === undefined || isQuote(char) || ",{}[]\n\r+()".includes(char)) break;
+      if (
+        char === undefined ||
+        isQuote(char) ||
+        ",{}[]\n\r".includes(char) ||
+        (this.functionCallDepth > 0 && char === ")")
+      ) {
+        break;
+      }
       if (
         char === "/" &&
         (this.peek(1) === "/" || this.peek(1) === "*") &&
@@ -663,7 +699,15 @@ class JsonRepairParser {
     if (this.input[next] !== "(") return null;
 
     this.position = next + 1;
-    const value = this.parseValue();
+    this.enterNesting();
+    this.functionCallDepth++;
+    let value: string;
+    try {
+      value = this.parseValue();
+    } finally {
+      this.functionCallDepth--;
+      this.depth--;
+    }
     this.skipIgnorable();
     if (this.peek() === ")") this.position++;
     if (this.peek() === ";") this.position++;
@@ -728,14 +772,13 @@ class JsonRepairParser {
     return this.isLikelyClosingQuoteAfter(index + 1);
   }
 
-  private isLikelyClosingQuoteAfter(
-    afterQuote: number,
-    allowMissingComma = true,
-    boundaryCache?: Map<number, boolean>,
-  ): boolean {
+  private isLikelyClosingQuoteAfter(afterQuote: number, allowMissingComma = true): boolean {
     const next = this.nextSignificantIndex(afterQuote);
-    // Rejected speculative quotes often share the same following token.
-    const cached = boundaryCache?.get(next);
+    const canOmitComma = allowMissingComma && next > afterQuote;
+    // Rejected speculative quotes after comments often jump to the same token.
+    // Key by `(next, canOmitComma)` so repeated scans stay linear.
+    const cacheKey = next * 2 + (canOmitComma ? 1 : 0);
+    const cached = this.closingBoundaryCache?.get(cacheKey);
     if (cached !== undefined) return cached;
     const char = this.input[next];
     // Whitespace between the quote and a new value generally means the comma
@@ -746,31 +789,38 @@ class JsonRepairParser {
       char === undefined ||
       ",:[]{}+);".includes(char) ||
       isQuote(char) ||
-      isDigit(char) ||
-      (allowMissingComma &&
-        next > afterQuote &&
-        this.canStartValueAt(next) &&
-        !this.bareWordRunsIntoQuote(next)) ||
+      (isDigit(char) && !this.bareTokenRunsIntoQuote(next)) ||
+      (canOmitComma && this.canStartValueAt(next) && !this.bareTokenRunsIntoQuote(next)) ||
       this.isKeywordAt(next) ||
       this.looksLikeObjectKeyAt(next);
-    boundaryCache?.set(next, result);
+    if (this.significantIndices !== undefined || this.boundaryScanWork > 256) {
+      this.closingBoundaryCache ??= new Map();
+      this.closingBoundaryCache.set(cacheKey, result);
+    }
     return result;
   }
 
   /**
-   * Whether a bare word at `start` runs into a quote before any delimiter.
-   * `['x' abc]` is a missing comma before the unquoted value `abc`, but in
-   * `"said "hi" ok"` the word `ok` ends at a quote, so the quote before it was
-   * unescaped string content. The scan stops at the first quote, so successive
-   * calls cover disjoint ranges.
+   * Whether a bare word or number at `start` runs into a quote before any delimiter.
+   * `['x' abc]` / `['x'1]` are missing commas before a value, but in
+   * `"said "hi" ok"` or `"version "2" released"` the token ends at a quote, so
+   * the quote before it was unescaped string content. The scan stops at the
+   * first quote, so successive calls cover disjoint ranges.
    */
-  private bareWordRunsIntoQuote(start: number): boolean {
-    if (!isIdentifierStart(this.input[start])) return false;
+  private bareTokenRunsIntoQuote(start: number): boolean {
+    if (!isIdentifierStart(this.input[start]) && !isDigit(this.input[start])) return false;
     for (let index = start + 1; index < this.input.length; index++) {
       const char = this.input[index];
-      if (char === undefined || ",:[]{}\n\r".includes(char)) return false;
-      if (isQuote(char)) return true;
+      if (char === undefined || ",:[]{}\n\r".includes(char)) {
+        this.boundaryScanWork += index - start;
+        return false;
+      }
+      if (isQuote(char)) {
+        this.boundaryScanWork += index - start;
+        return true;
+      }
     }
+    this.boundaryScanWork += this.input.length - start;
     return false;
   }
 
@@ -787,10 +837,15 @@ class JsonRepairParser {
     if (!isIdentifierStart(this.input[start])) return false;
     for (let index = start + 1; index < this.input.length; index++) {
       const char = this.input[index];
-      if (char === ":") return true;
+      if (char === ":") {
+        this.boundaryScanWork += index - start;
+        return true;
+      }
       if (isIdentifierPart(char) || char === "-" || isWhitespace(char)) continue;
+      this.boundaryScanWork += index - start;
       return false;
     }
+    this.boundaryScanWork += this.input.length - start;
     return false;
   }
 

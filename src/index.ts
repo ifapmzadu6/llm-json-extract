@@ -181,9 +181,23 @@ function collectCandidates(
     for (const m of sortedByDocPos) pushWithLeadingContainer(m.body, m.truncated);
   }
 
-  // Strategy 2: code fences in document order.
+  // Strategy 2: code fences in document order (labeled json/jsonc/json5 before bare).
   if (tryCodeFence) {
-    for (const f of findAllCodeFences(text)) pushWithLeadingContainer(f);
+    const fences = findAllCodeFences(text);
+    // If tags were found, tags are the primary strategy and trailing unclosed
+    // fences are chatter; otherwise a cut-off fence is the truncated answer.
+    const hasTags = tagMatches.length > 0;
+    if (pickLast && !hasTags) {
+      const truncatedFence = fences.find((f) => f.truncated);
+      if (truncatedFence !== undefined) {
+        const candidate = pushWithLeadingContainer(truncatedFence.body, true);
+        if (cutOff === null) cutOff = candidate;
+      }
+    }
+    for (const f of fences) {
+      const candidate = pushWithLeadingContainer(f.body, f.truncated);
+      if (f.truncated && !hasTags && cutOff === null) cutOff = candidate;
+    }
   }
 
   // Strategy 3: bare balanced JSON runs.
@@ -311,11 +325,41 @@ export interface Validator<T> {
 }
 
 /**
+ * Validation issue reported by a {@link StandardSchemaV1} validator.
+ */
+export interface StandardSchemaIssue {
+  readonly message: string;
+  readonly path?: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }> | undefined;
+}
+
+/**
+ * Minimal structural subset of Standard Schema v1 (`~standard`), implemented
+ * natively by zod (3.24+ / 4+), valibot (1+), arktype (2+), and others.
+ * Only synchronous schemas are supported by {@link extractJsonWith}.
+ */
+export interface StandardSchemaV1<Output = unknown> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly validate: (
+      value: unknown,
+    ) =>
+      | { readonly value: Output; readonly issues?: undefined }
+      | { readonly issues: ReadonlyArray<StandardSchemaIssue> }
+      | Promise<
+          | { readonly value: Output; readonly issues?: undefined }
+          | { readonly issues: ReadonlyArray<StandardSchemaIssue> }
+        >;
+  };
+}
+
+/**
  * Extract, parse, and validate JSON from LLM output.
  *
- * Accepts either:
- *  - a {@link Validator} (anything with a `.parse(unknown) => T` method, e.g. a zod schema), or
- *  - a plain `(unknown) => T` function (for valibot, arktype, ad-hoc checks, etc.).
+ * Accepts:
+ *  - a {@link Validator} (anything with a `.parse(unknown) => T` method, e.g. a zod schema),
+ *  - a {@link StandardSchemaV1} schema (valibot, arktype, zod, etc.), or
+ *  - a plain `(unknown) => T` function (for ad-hoc checks or custom libraries).
  *
  * Candidates that parse but fail validation are skipped in favor of the
  * next candidate. This handles cases where an earlier candidate happens
@@ -323,17 +367,22 @@ export interface Validator<T> {
  * prose).
  *
  * @example
- *   // zod (or anything with `.parse`): pass the schema directly
+ *   // zod, valibot, arktype — pass the schema directly
  *   const User = z.object({ name: z.string(), age: z.number() });
  *   const user = extractJsonWith(text, User);
  *
  * @example
- *   // valibot: wrap in a function
- *   const user = extractJsonWith(text, (x) => v.parse(UserSchema, x));
+ *   // plain function validator
+ *   const user = extractJsonWith(text, (x) => assertUser(x));
  */
 export function extractJsonWith<T>(
   text: string,
   validator: Validator<T>,
+  options?: ExtractOptions,
+): T;
+export function extractJsonWith<T>(
+  text: string,
+  validator: StandardSchemaV1<T>,
   options?: ExtractOptions,
 ): T;
 export function extractJsonWith<T>(
@@ -343,11 +392,10 @@ export function extractJsonWith<T>(
 ): T;
 export function extractJsonWith<T>(
   text: string,
-  validator: Validator<T> | ((value: unknown) => T),
+  validator: Validator<T> | StandardSchemaV1<T> | ((value: unknown) => T),
   options: ExtractOptions = {},
 ): T {
-  const validate: (value: unknown) => T =
-    typeof validator === "function" ? validator : (x) => validator.parse(x);
+  const validate = toValidateFn(validator);
   const candidates = usableCandidates(text, options);
   const repair = options.repair ?? true;
   // Two passes: try structured (object/array) candidates first, then primitives.
@@ -356,22 +404,21 @@ export function extractJsonWith<T>(
   let lastError: unknown;
   let lastCandidate: string | null = null;
   let lastStage: "parse" | "validate" = "parse";
-  // The first structured candidate is the most likely "real answer"; remember
-  // its failure so we can surface it even if a later primitive candidate also
-  // fails validation. Without this, the primitives loop would overwrite the
-  // structured failure with a less informative stray-prose error.
-  let structuredError:
-    | { stage: "parse" | "validate"; error: unknown; extracted: string }
-    | undefined;
+  // Remember the first structured validation failure so a later primitive
+  // candidate failing validation cannot overwrite it, and remember the first
+  // parse failure in case no candidate parses at all.
+  let structuredValidationError: { error: unknown; extracted: string } | undefined;
+  let firstParseError: { error: unknown; extracted: string } | undefined;
   const primitives: { value: unknown; extracted: string }[] = [];
   for (const candidate of candidates) {
     lastCandidate = candidate;
     const parsed = tryParse(candidate, repair);
     if (!parsed.ok) {
-      lastStage = "parse";
-      lastError = parsed.error;
-      if (structuredError === undefined) {
-        structuredError = { stage: "parse", error: parsed.error, extracted: candidate };
+      if (lastStage === "parse") {
+        lastError = parsed.error;
+      }
+      if (firstParseError === undefined) {
+        firstParseError = { error: parsed.error, extracted: candidate };
       }
       continue;
     }
@@ -382,10 +429,11 @@ export function extractJsonWith<T>(
     try {
       return validate(parsed.value);
     } catch (err) {
+      if (err instanceof AsyncValidatorError) throw new TypeError(err.message);
       lastStage = "validate";
       lastError = err;
-      if (structuredError === undefined) {
-        structuredError = { stage: "validate", error: err, extracted: candidate };
+      if (structuredValidationError === undefined) {
+        structuredValidationError = { error: err, extracted: candidate };
       }
     }
   }
@@ -394,14 +442,18 @@ export function extractJsonWith<T>(
     try {
       return validate(p.value);
     } catch (err) {
+      if (err instanceof AsyncValidatorError) throw new TypeError(err.message);
       lastStage = "validate";
       lastError = err;
     }
   }
-  if (structuredError !== undefined) {
-    lastStage = structuredError.stage;
-    lastError = structuredError.error;
-    lastCandidate = structuredError.extracted;
+  if (structuredValidationError !== undefined) {
+    lastStage = "validate";
+    lastError = structuredValidationError.error;
+    lastCandidate = structuredValidationError.extracted;
+  } else if (lastStage === "parse" && firstParseError !== undefined) {
+    lastError = firstParseError.error;
+    lastCandidate = firstParseError.extracted;
   }
   throw new LlmJsonExtractError({
     message: `${lastStage === "parse" ? "JSON.parse" : "Validation"} failed for all candidates: ${
@@ -416,21 +468,179 @@ export function extractJsonWith<T>(
 
 // ---------- internals ----------
 
+class AsyncValidatorError extends Error {
+  constructor() {
+    super("Async Standard Schema validators are not supported by extractJsonWith");
+  }
+}
+
+class StandardSchemaValidationError extends Error {
+  readonly issues: ReadonlyArray<StandardSchemaIssue>;
+
+  constructor(issues: ReadonlyArray<StandardSchemaIssue>) {
+    super(formatStandardSchemaIssues(issues));
+    this.name = "StandardSchemaValidationError";
+    this.issues = issues;
+  }
+}
+
+function formatStandardSchemaIssues(issues: ReadonlyArray<StandardSchemaIssue>): string {
+  if (issues.length === 0) return "Validation failed";
+  return issues
+    .map((issue) => {
+      if (issue.path === undefined || issue.path.length === 0) return issue.message;
+      const path = issue.path
+        .map((segment) =>
+          typeof segment === "object" && segment !== null && "key" in segment
+            ? String(segment.key)
+            : String(segment),
+        )
+        .join(".");
+      return `${path}: ${issue.message}`;
+    })
+    .join("; ");
+}
+
+function isValidatorObject<T>(
+  validator: Validator<T> | StandardSchemaV1<T> | ((value: unknown) => T),
+): validator is Validator<T> {
+  return (
+    (typeof validator === "object" || typeof validator === "function") &&
+    validator !== null &&
+    "parse" in validator &&
+    typeof validator.parse === "function"
+  );
+}
+
+function isStandardSchema<T>(
+  validator: Validator<T> | StandardSchemaV1<T> | ((value: unknown) => T),
+): validator is StandardSchemaV1<T> {
+  return (
+    (typeof validator === "object" || typeof validator === "function") &&
+    validator !== null &&
+    "~standard" in validator &&
+    typeof validator["~standard"] === "object" &&
+    validator["~standard"] !== null &&
+    validator["~standard"].version === 1 &&
+    typeof validator["~standard"].validate === "function"
+  );
+}
+
+function toValidateFn<T>(
+  validator: Validator<T> | StandardSchemaV1<T> | ((value: unknown) => T),
+): (value: unknown) => T {
+  if (isValidatorObject(validator)) return (x) => validator.parse(x);
+  if (isStandardSchema(validator)) {
+    const standard = validator["~standard"];
+    return (x: unknown): T => {
+      const result = standard.validate(x);
+      if (
+        result !== null &&
+        typeof result === "object" &&
+        "then" in result &&
+        typeof result.then === "function"
+      ) {
+        throw new AsyncValidatorError();
+      }
+      const syncResult = result as
+        | { readonly value: T; readonly issues?: undefined }
+        | { readonly issues: ReadonlyArray<StandardSchemaIssue> };
+      if (syncResult.issues !== undefined) {
+        throw new StandardSchemaValidationError(syncResult.issues);
+      }
+      return syncResult.value;
+    };
+  }
+  return validator;
+}
+
+const JSON_NUMBER_TOKEN = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+function isDataIndicatorChar(ch: string): boolean {
+  return ch === '"' || ch === "\u201c" || ch === "\u201d" || ch === ":" || ch === "{" || ch === "[";
+}
+
+function isSingleQuoteOpener(ch: string): boolean {
+  return ch === "'" || ch === "`" || ch === "\u00b4" || ch === "\u2018" || ch === "\u2019";
+}
+
+function isArraySeparator(ch: string): boolean {
+  return ch === "," || ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || /\s/.test(ch);
+}
+
 /**
- * Arrays that are probably prose rather than data: `[Thinking]`, Markdown link
- * text, a `[1]` citation, or a `[ ]` checkbox. Anything with double quotes,
- * colons, or nested containers counts as data, as do `[]`, number lists,
- * literal lists, and Python-style `['a', 'b']` (a quote opening an item).
+ * Arrays that are probably prose rather than data: `[Thinking]`, `[思考中]`,
+ * Markdown link text, a `[1]` citation, or a `[ ]` checkbox. Anything with
+ * double quotes, colons, or nested containers counts as data, as do `[]`,
+ * number lists, literal lists, and Python-style `['a', 'b']` (a quote opening
+ * an item).
  */
 function isBracketedProse(candidate: string): boolean {
-  if (candidate[0] !== "[" || /["\u201c\u201d:{[]/.test(candidate.slice(1))) return false;
-  const inner = candidate.slice(1, -1);
-  if (/(?:^|,)\s*['`\u00b4\u2018\u2019]/.test(inner)) return false;
-  return (
-    /^\s+$/.test(inner) ||
-    /^\s*\d{1,3}\s*$/.test(inner) ||
-    inner.split(/[^A-Za-z]+/).some((word) => word !== "" && !LITERAL_WORDS.has(word))
-  );
+  if (candidate[0] !== "[" || !candidate.endsWith("]")) return false;
+  const end = candidate.length - 1;
+  if (end <= 1) return false;
+
+  let hasComma = false;
+  let hasNonSpace = false;
+  let hasData = false;
+  let tokenCount = 0;
+  let singleSmallInt = false;
+  let atItemStart = true;
+  let sawProseWord = false;
+  let i = 1;
+
+  while (i < end) {
+    while (i < end) {
+      const ch = candidate[i]!;
+      if (ch === ",") {
+        hasComma = true;
+        hasNonSpace = true;
+        atItemStart = true;
+        i++;
+      } else if (isArraySeparator(ch)) {
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (i >= end) break;
+    hasNonSpace = true;
+
+    const first = candidate[i]!;
+    if (isDataIndicatorChar(first) || (atItemStart && isSingleQuoteOpener(first))) {
+      return false;
+    }
+
+    const start = i;
+    while (i < end) {
+      const ch = candidate[i]!;
+      if (isArraySeparator(ch)) break;
+      if (isDataIndicatorChar(ch)) return false;
+      i++;
+    }
+    atItemStart = false;
+
+    if (sawProseWord) continue;
+    const token = candidate.slice(start, i);
+    if (token === "...") continue;
+    tokenCount++;
+    if (tokenCount === 1 && !hasComma && /^\d{1,3}$/.test(token)) {
+      singleSmallInt = true;
+      hasData = true;
+      continue;
+    }
+    singleSmallInt = false;
+    if (!LITERAL_WORDS.has(token) && !JSON_NUMBER_TOKEN.test(token)) {
+      sawProseWord = true;
+    } else {
+      hasData = true;
+    }
+  }
+
+  if (sawProseWord) return true;
+  if (!hasNonSpace) return true;
+  if (tokenCount === 1 && singleSmallInt && !hasComma) return true;
+  return !hasData;
 }
 
 const LITERAL_WORDS: ReadonlySet<string> = new Set([
@@ -464,14 +674,30 @@ interface TagMatch {
   end: number; // index just past closing `>`
 }
 
+function nextOpenTag(text: string, openRe: RegExp): RegExpExecArray | null {
+  for (let m = openRe.exec(text); m !== null; m = openRe.exec(text)) {
+    if (!m[0].endsWith("/>")) return m;
+  }
+  return null;
+}
+
 function findAllTagMatches(text: string, tags: readonly string[]): TagMatch[] {
   const out: TagMatch[] = [];
-  for (const tag of tags) {
+  const seenTags = new Set<string>();
+  for (const rawTag of tags) {
+    const tag = rawTag.trim();
+    if (tag.length === 0) continue;
+    const normalized = tag.toLowerCase();
+    if (seenTags.has(normalized)) continue;
+    seenTags.add(normalized);
+
     const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const openRe = new RegExp(`<${escaped}(?:\\s[^>]*)?>`, "gi");
-    const closeRe = new RegExp(`</${escaped}>`, "gi");
-    const closeAt = new RegExp(`</${escaped}>`, "iy");
-    let m = openRe.exec(text);
+    // XML forbids `<` inside tag attributes; excluding it here also prevents
+    // quadratic rescanning on inputs with many unclosed `<tag ` prefixes.
+    const openRe = new RegExp(`<${escaped}(?:\\s[^<>]*)?>`, "gi");
+    const closeRe = new RegExp(`</${escaped}\\s*>`, "gi");
+    const closeAt = new RegExp(`</${escaped}\\s*>`, "iy");
+    let m = nextOpenTag(text, openRe);
     while (m !== null) {
       const start = m.index;
       const bodyStart = start + m[0].length;
@@ -481,10 +707,46 @@ function findAllTagMatches(text: string, tags: readonly string[]): TagMatch[] {
         // cut off. Take the last opening tag's body through the end of the
         // text; repair can close truncated strings and containers.
         let last = m;
-        for (let next = openRe.exec(text); next !== null; next = openRe.exec(text)) last = next;
+        for (
+          let next = nextOpenTag(text, openRe);
+          next !== null;
+          next = nextOpenTag(text, openRe)
+        ) {
+          last = next;
+        }
         const body = text.slice(last.index + last[0].length);
         out.push({ body, truncated: isCutOffBody(body), start: last.index, end: text.length });
         break;
+      }
+      if (close.contentEnd < close.start) {
+        // An earlier unclosed mention like `I will use <result> tags:\n<result>{...}</result>`
+        // or `Use <result>{} as format, then <result>{...}</result>` should not swallow
+        // a later opening tag outside the balanced JSON content before `</result>`.
+        openRe.lastIndex = close.contentEnd;
+        let inner: RegExpExecArray | null = null;
+        for (
+          let next = nextOpenTag(text, openRe);
+          next !== null && next.index < close.start;
+          next = nextOpenTag(text, openRe)
+        ) {
+          inner = next;
+        }
+        if (inner !== null) {
+          const innerStart = inner.index;
+          const innerBodyStart = innerStart + inner[0].length;
+          const innerClose = findTagClose(text, closeRe, closeAt, innerBodyStart);
+          if (innerClose !== null) {
+            out.push({
+              body: text.slice(innerBodyStart, innerClose.start),
+              truncated: false,
+              start: innerStart,
+              end: innerClose.end,
+            });
+            openRe.lastIndex = innerClose.end;
+            m = nextOpenTag(text, openRe);
+            continue;
+          }
+        }
       }
       out.push({
         body: text.slice(bodyStart, close.start),
@@ -493,15 +755,15 @@ function findAllTagMatches(text: string, tags: readonly string[]): TagMatch[] {
         end: close.end,
       });
       openRe.lastIndex = close.end;
-      m = openRe.exec(text);
+      m = nextOpenTag(text, openRe);
     }
   }
   return out;
 }
 
 /**
- * Whether an unclosed tag body holds JSON that stops mid-value, as opposed to
- * complete JSON whose closing tag was consumed by a stop sequence.
+ * Whether an unclosed tag or fence body holds JSON that stops mid-value, as
+ * opposed to complete JSON whose closing delimiter was consumed by a stop sequence.
  */
 function isCutOffBody(body: string): boolean {
   let start = skipWhitespace(body, 0);
@@ -523,22 +785,25 @@ function findTagClose(
   closeRe: RegExp,
   closeAt: RegExp,
   bodyStart: number,
-): { start: number; end: number } | null {
+): { start: number; end: number; contentEnd: number } | null {
   const jsonStart = skipWhitespace(text, bodyStart);
   const first = text[jsonStart];
   if (first === "{" || first === "[") {
     const jsonEnd = findBalancedEnd(text, jsonStart, closeAt);
     if (jsonEnd !== null) {
-      return findClosingTag(text, closeRe, jsonEnd + 1);
+      const found = findClosingTag(text, closeRe, jsonEnd + 1);
+      if (found !== null) return { ...found, contentEnd: jsonEnd + 1 };
     }
   }
   if (first === '"') {
     const stringEnd = findJsonStringEnd(text, jsonStart);
     if (stringEnd !== null) {
-      return findClosingTag(text, closeRe, stringEnd + 1);
+      const found = findClosingTag(text, closeRe, stringEnd + 1);
+      if (found !== null) return { ...found, contentEnd: stringEnd + 1 };
     }
   }
-  return findClosingTag(text, closeRe, bodyStart);
+  const found = findClosingTag(text, closeRe, bodyStart);
+  return found === null ? null : { ...found, contentEnd: bodyStart };
 }
 
 function findClosingTag(
@@ -572,46 +837,160 @@ function findJsonStringEnd(text: string, start: number): number | null {
       escaped = true;
       continue;
     }
+    if (ch === "\n" || ch === "\r") return null;
     if (ch === '"') return i;
   }
   return null;
 }
 
-// Block form: the language tag (if any) is followed by a newline and the
-// closing ``` sits on its own line (optionally indented). Requiring the close
-// to be at a line boundary — rather than the first ``` anywhere — means triple
-// backticks embedded inside the body (e.g. inside a JSON string value) don't
-// prematurely terminate the fence.
-const LABELED_BLOCK_FENCE = /```json[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/gi;
-const BARE_BLOCK_FENCE = /```[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```/g;
-// Inline form: language tag and body share a single line, closed by the first
-// ``` on that line. A single `[ \t]` separator (not `[ \t]+`) is required
-// before the body: pairing a `[ \t]+` run with the lazy `[^\n]*?` body — whose
-// character class also matches spaces/tabs — lets the two quantifiers split a
-// long whitespace run in O(n) ways per start position, so an unterminated fence
-// with many spaces triggers polynomial backtracking (ReDoS). With one fixed
-// separator char only a single unbounded quantifier remains, keeping matching
-// linear. Any extra leading whitespace is folded into the body capture and
-// stripped by the caller's trim(), so accepted inputs are unchanged.
-const LABELED_INLINE_FENCE = /```json[ \t]([^\n]*?)```/gi;
-const BARE_INLINE_FENCE = /```[ \t]([^\n]*?)```/g;
+const JSON_FENCE_LANGS: ReadonlySet<string> = new Set([
+  "json",
+  "jsonc",
+  "json5",
+  "jsonl",
+  "ndjson",
+]);
+const BLOCK_FENCE_INFO = /^([A-Za-z0-9_+-]*)[ \t]*$/;
+const INLINE_JSON_FENCE_PREFIX = /^(?:json(?:c|5|l)?|ndjson)[ \t]/i;
 
-function collectFences(text: string, ...patterns: RegExp[]): string[] {
-  const found: { body: string; start: number }[] = [];
-  for (const pattern of patterns) {
-    for (const m of text.matchAll(pattern)) {
-      if (m[1] !== undefined && m.index !== undefined) {
-        found.push({ body: m[1], start: m.index });
+interface FenceMatch {
+  body: string;
+  labeled: boolean;
+  truncated: boolean;
+}
+
+function looksLikeFenceJsonBody(body: string): boolean {
+  const start = skipWhitespace(body, 0);
+  const first = body[start];
+  return first === "{" || first === "[" || first === '"';
+}
+
+function isClosingFenceLine(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  minTicks: number,
+): boolean {
+  let i = lineStart;
+  while (i < lineEnd && (text[i] === " " || text[i] === "\t")) i++;
+  const tickStart = i;
+  while (i < lineEnd && text[i] === "`") i++;
+  if (i - tickStart < minTicks) return false;
+  while (i < lineEnd && (text[i] === " " || text[i] === "\t")) i++;
+  return i === lineEnd;
+}
+
+/**
+ * Linear-time CommonMark-aware code fence scanner.
+ *
+ * Tracks open/close fence state so closing fences from non-JSON blocks (such as
+ * ` ```python `) are never mis-paired as opening bare fences, supports 3+
+ * backticks and JSON-family language tags (`json`, `jsonc`, `json5`, `jsonl`,
+ * `ndjson`), handles inline fences on a single line, and detects unclosed
+ * fences at EOF (stop sequence or token-limit truncation).
+ */
+function findAllCodeFences(text: string): FenceMatch[] {
+  const labeled: FenceMatch[] = [];
+  const bare: FenceMatch[] = [];
+  let openFence: { lang: string; fenceLen: number; bodyStart: number } | null = null;
+  let prevLineEnd = 0;
+
+  let lineStart = 0;
+  while (lineStart <= text.length) {
+    const nlIndex = text.indexOf("\n", lineStart);
+    const hasNextLine = nlIndex !== -1;
+    const rawLineEnd = hasNextLine ? nlIndex : text.length;
+    const lineEnd =
+      rawLineEnd > lineStart && text[rawLineEnd - 1] === "\r" ? rawLineEnd - 1 : rawLineEnd;
+    const nextLineStart = hasNextLine ? nlIndex + 1 : text.length + 1;
+
+    if (openFence !== null) {
+      if (isClosingFenceLine(text, lineStart, lineEnd, openFence.fenceLen)) {
+        const bodyEnd = Math.max(openFence.bodyStart, prevLineEnd);
+        const body = text.slice(openFence.bodyStart, bodyEnd);
+        if (JSON_FENCE_LANGS.has(openFence.lang)) {
+          labeled.push({ body, labeled: true, truncated: false });
+        } else if (openFence.lang === "") {
+          bare.push({ body, labeled: false, truncated: false });
+        }
+        openFence = null;
+      }
+      prevLineEnd = lineEnd;
+      lineStart = nextLineStart;
+      continue;
+    }
+
+    let firstNonSpace = lineStart;
+    while (
+      firstNonSpace < lineEnd &&
+      (text[firstNonSpace] === " " || text[firstNonSpace] === "\t")
+    ) {
+      firstNonSpace++;
+    }
+
+    let pos = firstNonSpace;
+    while (pos < lineEnd) {
+      const tickStart = text.indexOf("```", pos);
+      if (tickStart === -1 || tickStart >= lineEnd) break;
+      let tickEnd = tickStart + 3;
+      while (tickEnd < lineEnd && text[tickEnd] === "`") tickEnd++;
+      const fenceLen = tickEnd - tickStart;
+      const closingTicks = "`".repeat(fenceLen);
+      const rest = text.slice(tickEnd, lineEnd);
+
+      const inlineJson = INLINE_JSON_FENCE_PREFIX.exec(rest);
+      if (inlineJson !== null) {
+        const bodyStart = tickEnd + inlineJson[0].length;
+        const closeIdx = text.indexOf(closingTicks, bodyStart);
+        if (closeIdx !== -1 && closeIdx < lineEnd) {
+          labeled.push({ body: text.slice(bodyStart, closeIdx), labeled: true, truncated: false });
+          pos = closeIdx + fenceLen;
+          continue;
+        }
+        break;
+      }
+
+      if (text[tickEnd] === " " || text[tickEnd] === "\t") {
+        const closeIdx = text.indexOf(closingTicks, tickEnd + 1);
+        if (closeIdx !== -1 && closeIdx < lineEnd) {
+          bare.push({ body: text.slice(tickEnd + 1, closeIdx), labeled: false, truncated: false });
+          pos = closeIdx + fenceLen;
+          continue;
+        }
+        if (hasNextLine && tickStart === firstNonSpace && rest.trim().length === 0) {
+          openFence = { lang: "", fenceLen, bodyStart: nextLineStart };
+        }
+        break;
+      }
+
+      const infoMatch = BLOCK_FENCE_INFO.exec(rest);
+      if (infoMatch !== null && hasNextLine) {
+        const lang = (infoMatch[1] ?? "").toLowerCase();
+        if (tickStart === firstNonSpace || JSON_FENCE_LANGS.has(lang)) {
+          openFence = { lang, fenceLen, bodyStart: nextLineStart };
+          break;
+        }
+      }
+
+      pos = tickEnd;
+    }
+
+    prevLineEnd = lineEnd;
+    lineStart = nextLineStart;
+  }
+
+  if (openFence !== null) {
+    const body = text.slice(openFence.bodyStart);
+    if (JSON_FENCE_LANGS.has(openFence.lang)) {
+      labeled.push({ body, labeled: true, truncated: isCutOffBody(body) });
+    } else if (openFence.lang === "") {
+      const truncated = isCutOffBody(body);
+      if (truncated || looksLikeFenceJsonBody(body)) {
+        bare.push({ body, labeled: false, truncated });
       }
     }
   }
-  return found.sort((a, b) => a.start - b.start).map((x) => x.body);
-}
 
-function findAllCodeFences(text: string): string[] {
-  // Labeled ```json fences (case-insensitive) take priority over bare ones.
-  const labeled = collectFences(text, LABELED_BLOCK_FENCE, LABELED_INLINE_FENCE);
-  const bare = collectFences(text, BARE_BLOCK_FENCE, BARE_INLINE_FENCE);
   return [...labeled, ...bare];
 }
 
