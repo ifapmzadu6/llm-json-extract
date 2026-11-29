@@ -549,6 +549,29 @@ class JsonRepairParser {
     }
 
     if (escaped === "u") {
+      if (this.peek(1) === "{") {
+        let cursor = this.position + 2;
+        const hexStart = cursor;
+        while (
+          cursor < this.input.length &&
+          isHexDigit(this.input[cursor]) &&
+          cursor - hexStart < 6
+        ) {
+          cursor++;
+        }
+        if (cursor > hexStart && this.input[cursor] === "}") {
+          const codePoint = Number.parseInt(this.input.slice(hexStart, cursor), 16);
+          if (codePoint <= 0x10ffff) {
+            this.position = cursor + 1;
+            return String.fromCodePoint(codePoint);
+          }
+        }
+        if (cursor >= this.input.length) {
+          this.position = this.input.length;
+          return "";
+        }
+        throw this.syntaxError("Invalid Unicode escape sequence");
+      }
       const hex = this.input.slice(this.position + 1, this.position + 5);
       if (/^[\da-fA-F]{4}$/.test(hex)) {
         this.position += 5;
@@ -559,6 +582,14 @@ class JsonRepairParser {
         return "";
       }
       throw this.syntaxError("Invalid Unicode escape sequence");
+    }
+
+    if (escaped === "x") {
+      const hex = this.input.slice(this.position + 1, this.position + 3);
+      if (/^[\da-fA-F]{2}$/.test(hex)) {
+        this.position += 3;
+        return String.fromCharCode(Number.parseInt(hex, 16));
+      }
     }
 
     if (escaped === "\n" || escaped === "\r") {
@@ -695,7 +726,13 @@ class JsonRepairParser {
 
     let next = this.position + 1;
     while (isIdentifierPart(this.input[next])) next++;
+    const firstIdent = this.input.slice(this.position, next);
     while (isWhitespace(this.input[next])) next++;
+    if (firstIdent === "new" && isIdentifierStart(this.input[next])) {
+      next++;
+      while (isIdentifierPart(this.input[next])) next++;
+      while (isWhitespace(this.input[next])) next++;
+    }
     if (this.input[next] !== "(") return null;
 
     this.position = next + 1;
@@ -1055,13 +1092,18 @@ function unwrapMarkdownCodeFence(input: string): string {
   const trimmed = input.trim();
   const wrapped =
     (trimmed.startsWith("[```") && trimmed.endsWith("```]")) ||
-    (trimmed.startsWith("{```") && trimmed.endsWith("```}"));
+    (trimmed.startsWith("{```") && trimmed.endsWith("```}")) ||
+    (trimmed.startsWith("[~~~") && trimmed.endsWith("~~~]")) ||
+    (trimmed.startsWith("{~~~") && trimmed.endsWith("~~~}"));
   const value = wrapped ? trimmed.slice(1, -1).trim() : trimmed;
-  if (!value.startsWith("```")) return input;
+  const fenceChar = value.startsWith("```") ? "`" : value.startsWith("~~~") ? "~" : null;
+  if (fenceChar === null) return input;
 
-  const closingFence = value.lastIndexOf("```");
+  let fenceLen = 3;
+  while (value[fenceLen] === fenceChar) fenceLen++;
+  const closingFence = value.lastIndexOf(fenceChar.repeat(fenceLen));
   const contentEnd = closingFence > 0 ? closingFence : value.length;
-  let contentStart = 3;
+  let contentStart = fenceLen;
   while (isIdentifierPart(value[contentStart]) || value[contentStart] === "-") contentStart++;
   while (isWhitespace(value[contentStart])) contentStart++;
   return value.slice(contentStart, contentEnd).trim();

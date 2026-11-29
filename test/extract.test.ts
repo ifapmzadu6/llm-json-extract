@@ -1128,4 +1128,79 @@ describe("prose and truncation around the answer", () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(({} as Record<string, unknown>).polluted2).toBeUndefined();
   });
+
+  it("deprioritizes draft JSON inside thinking/reasoning blocks behind answers outside", () => {
+    const fenced =
+      '<think>\nDraft:\n```json\n{"score": 0}\n```\n</think>\nFinal:\n```json\n{"score": 87}\n```';
+    expect(extractJson(fenced)).toEqual({ score: 87 });
+
+    const bare = '<thinking>Maybe {"score": 0}? No.</thinking>\nAnswer: {"score": 87}';
+    expect(extractJson(bare)).toEqual({ score: 87 });
+
+    const tagInReasoning =
+      '<reasoning>Format is <result>{"score": 0}</result></reasoning>\n```json\n{"score": 87}\n```';
+    expect(extractJson(tagInReasoning)).toEqual({ score: 87 });
+
+    // Abandoned open brace inside a closed thinking block does not mark later JSON as truncated.
+    const unclosedInThinking = '<thinking>Consider {"draft": 1?</thinking>\nAnswer: {"final": 2}';
+    expect(extractJson(unclosedInThinking)).toEqual({ final: 2 });
+
+    // Falls back to thinking block when nothing exists outside.
+    expect(extractJson('<think>The answer is {"only": 1}</think>\nDone!')).toEqual({ only: 1 });
+
+    // Literal thinking tags inside a JSON string are never stripped or deprioritized.
+    expect(extractJson('{"tag": "<think>not thinking</think>", "ok": true}')).toEqual({
+      tag: "<think>not thinking</think>",
+      ok: true,
+    });
+
+    // Explicitly configuring a thinking tag name extracts from it normally.
+    expect(
+      extractJson('<thinking>{"wanted": true}</thinking>\n{"other": false}', {
+        tags: ["thinking"],
+      }),
+    ).toEqual({ wanted: true });
+  });
+
+  it("extracts JSON preceded by prose inside a tag or fence body", () => {
+    const leadingProse = '<result>\nHere is the JSON:\n{"a": 1}\n</result>';
+    expect(extractJson(leadingProse, { tryBareJson: false })).toEqual({ a: 1 });
+
+    const withEarlierBare =
+      'Example: {"wrong": 1}\n<result>\nHere you go:\n{"right": 2}\n</result>';
+    expect(extractJson(withEarlierBare)).toEqual({ right: 2 });
+
+    const proseAndFence = '<result>\nHere is the answer:\n```json\n{"a": 1}\n```\n</result>';
+    expect(extractJson(proseAndFence, { tryCodeFence: false, tryBareJson: false })).toEqual({
+      a: 1,
+    });
+  });
+
+  it("supports CommonMark tilde code fences (~~~json / ~~~) and ignores non-JSON tilde fences", () => {
+    expect(extractJson('Here:\n~~~json\n{"a": 1}\n~~~', { tryBareJson: false })).toEqual({ a: 1 });
+    expect(
+      extractJson('~~~python\nx = 1\n~~~\nProse\n~~~json\n{"a": 2}\n~~~', { tryBareJson: false }),
+    ).toEqual({ a: 2 });
+    expect(
+      extractJson("<result>~~~json\n{a: 1,}\n~~~</result>", {
+        tryCodeFence: false,
+        tryBareJson: false,
+      }),
+    ).toEqual({ a: 1 });
+    expect(() => extractJson('~~~json\n{"a": [1, 2', { tryBareJson: false })).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+  });
+
+  it("scans many thinking tag prefixes and tilde fences in linear time", () => {
+    for (const evil of [
+      "<think ".repeat(20_000),
+      `${"<think> ".repeat(20_000)}</think>`,
+      "~~~json\n".repeat(20_000),
+    ]) {
+      const start = performance.now();
+      extractJsonCandidates(evil, { tryBareJson: false });
+      expect(performance.now() - start).toBeLessThan(1_000);
+    }
+  });
 });
