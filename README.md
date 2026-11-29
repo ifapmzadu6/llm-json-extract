@@ -374,11 +374,12 @@ candidate list ──► for each: built-in repair → JSON.parse → (your vali
 Details worth knowing:
 
 - Tag matching is case-insensitive and tolerates attributes (`<result lang="json">`).
-- If a tag or fence body is a complete object/array followed by a line of prose (`{…}\nHope this helps!`), that object/array is also offered as a candidate on its own. Newline-delimited JSON is only joined into an array when every line is an object or array, so a trailing prose line is never wrapped into the result.
+- Candidates strictly inside closed reasoning blocks (`<think>`, `<thinking>`, `<reasoning>`, `<thought>`, `<scratchpad>`) are deprioritized behind answers outside them, while still kept as a fallback if no outside candidate exists (and literal `<think>…</think>` inside a JSON string is untouched).
+- If a tag or fence body wraps an object/array in prose (`Here is the JSON:\n{…}` or `{…}\nHope this helps!`), the embedded container is also offered as a candidate on its own. Newline-delimited JSON is only joined into an array when every line is an object or array, so a trailing prose line is never wrapped into the result.
 - `//` and `/* */` glued to a word or colon (`http://…`, `src/*`) are treated as text rather than comments.
 - The bare-JSON scanner respects strings delimited by double, single, or smart quotes, escapes, and `//` / `/* */` comments, so braces and comment markers inside quoted values stay inside the candidate.
 - When an unmatched quote requires recovery, containers that parse without completing unmatched quotes or brackets are preserved as whole candidates. Recovery may select an enclosing parent, but cannot replace a complete container with an internal fragment. Raw candidates remain unchanged, including with `repair: false`.
-- Fence parsing uses a linear-time CommonMark-aware scanner — a ```` ``` ```` inside a JSON string won't terminate the block, non-JSON fences (like ` ```python `) are skipped without mis-pairing, `jsonc` / `json5` / `jsonl` / `ndjson` and 4+ backtick fences are recognized, and cut-off fences at EOF are detected.
+- Fence parsing uses a linear-time CommonMark-aware scanner — a ```` ``` ```` inside a JSON string won't terminate the block, non-JSON fences (like ` ```python `) are skipped without mis-pairing, `jsonc` / `json5` / `jsonl` / `ndjson`, tilde (`~~~`), and 4+ delimiter fences are recognized, and cut-off fences at EOF are detected.
 - Extraction uses linear-time bounded scans; bare-candidate recovery also checks disjoint containers and sorts candidate spans.
 - The independent built-in repairer covers the documented regular-parser categories from `jsonrepair` 3.15, including HTML-encoded quotes. Severely ambiguous malformed inputs can still be interpreted differently.
 - There is no streaming repair API: this project extracts candidates from complete text, so streamed input must be buffered first.

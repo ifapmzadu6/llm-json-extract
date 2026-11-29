@@ -220,4 +220,21 @@ describe("jsonrepair-compatible quote handling", () => {
     expect(() => repairJson('{"a":'.repeat(5_000))).toThrow(SyntaxError);
     expect(() => repairJson(`${"a(".repeat(5_000)}1${")".repeat(5_000)}`)).toThrow(SyntaxError);
   });
+
+  it("repairs ES6 \\u{...} code point escapes, \\xNN hex escapes, and `new Constructor(...)` wrappers", () => {
+    expect(JSON.parse(repairJson(String.raw`{"emoji": "\u{1F600}", "ascii": "\u{41}"}`))).toEqual({
+      emoji: "😀",
+      ascii: "A",
+    });
+    expect(() => repairJson(String.raw`{"bad": "\u{110000}"}`)).toThrow(SyntaxError);
+    expect(() => repairJson(String.raw`{"bad": "\u{}"}`)).toThrow(SyntaxError);
+    expect(JSON.parse(repairJson(String.raw`{"s": "\x41\x27B", "lit": "\xyz"}`))).toEqual({
+      s: "A'B",
+      lit: "xyz",
+    });
+    expect(JSON.parse(repairJson('{d: new Date("2026-01-01"), label: new feature}'))).toEqual({
+      d: "2026-01-01",
+      label: "new feature",
+    });
+  });
 });

@@ -76,6 +76,13 @@ export interface ExtractOptions {
 }
 
 const DEFAULT_TAGS = ["result", "json", "output"];
+const THINKING_TAGS: readonly string[] = [
+  "think",
+  "thinking",
+  "reasoning",
+  "thought",
+  "scratchpad",
+];
 
 export class LlmJsonExtractError extends Error {
   readonly stage: "extract" | "parse" | "validate";
@@ -146,58 +153,110 @@ function collectCandidates(
   const tryCodeFence = options.tryCodeFence ?? true;
   const tryBareJson = options.tryBareJson ?? true;
 
-  const candidates: Candidate[] = [];
-  const seen = new Set<string>();
-  const push = (s: string | null | undefined, truncated = false): Candidate | null => {
-    if (s === null || s === undefined) return null;
-    const trimmed = s.trim();
-    if (trimmed.length === 0 || seen.has(trimmed)) return null;
-    seen.add(trimmed);
-    const candidate = { text: trimmed, truncated };
-    candidates.push(candidate);
-    return candidate;
-  };
-  // `{...}\nHope this helps!` inside a tag: keep the full body first (it may be
-  // NDJSON), then offer the leading container on its own.
-  const pushWithLeadingContainer = (body: string, truncated = false): Candidate | null => {
+  const primary: Candidate[] = [];
+  const deferred: Candidate[] = [];
+  const primarySeen = new Set<string>();
+  const deferredSeen = new Set<string>();
+  const makePush =
+    (target: Candidate[], seen: Set<string>) =>
+    (s: string | null | undefined, truncated = false): Candidate | null => {
+      if (s === null || s === undefined) return null;
+      const trimmed = s.trim();
+      if (trimmed.length === 0 || seen.has(trimmed)) return null;
+      seen.add(trimmed);
+      const candidate = { text: trimmed, truncated };
+      target.push(candidate);
+      return candidate;
+    };
+  const pushPrimary = makePush(primary, primarySeen);
+  const pushDeferred = makePush(deferred, deferredSeen);
+
+  // Offer the full body first (it may be NDJSON or a primitive), then any
+  // container embedded inside prose in the body:
+  //  - `{...}\nHope this helps!` → leading container (fast path)
+  //  - `Here is the JSON:\n{...}` → inner fences / bare containers
+  const pushBody = (
+    push: (s: string | null | undefined, truncated?: boolean) => Candidate | null,
+    body: string,
+    truncated = false,
+  ): Candidate | null => {
     const candidate = push(body, truncated);
-    push(leadingContainer(body));
+    const trimmed = body.trim();
+    if (trimmed[0] === "{" || trimmed[0] === "[") {
+      push(leadingContainer(trimmed));
+    } else if (!truncated) {
+      if (trimmed.includes("```") || trimmed.includes("~~~")) {
+        for (const f of findAllCodeFences(trimmed)) {
+          if (!f.truncated) push(f.body);
+        }
+      }
+      if (trimmed.includes("{") || trimmed.includes("[")) {
+        for (const span of findClosedBareJson(trimmed, scanBareJson(trimmed, true)).spans) {
+          const inner = trimmed.slice(span.start, span.end + 1);
+          if (!isBracketedProse(inner)) push(inner);
+        }
+      }
+    }
     return candidate;
   };
+
+  // Reasoning blocks (`<think>`, `<thinking>`, `<reasoning>`, etc.) frequently
+  // contain draft JSON or prompt examples. Deprioritize candidates strictly
+  // inside them so the final answer outside wins, while keeping them as a
+  // fallback if nothing else exists.
+  const thinkingSpans = findThinkingSpans(text, tags);
   // The answer that was cut off, when it is the one we would have used.
   let cutOff: Candidate | null = null;
 
   // Strategy 1: all tag matches, with the preferred one first.
   const tagMatches = findAllTagMatches(text, tags);
-  if (tagMatches.length > 0) {
-    const sortedByDocPos = [...tagMatches].sort((a, b) => a.start - b.start);
-    const preferred = pickLast
-      ? [...tagMatches].sort((a, b) => a.end - b.end).pop()
-      : sortedByDocPos[0];
-    if (preferred !== undefined) {
-      const candidate = pushWithLeadingContainer(preferred.body, preferred.truncated);
-      if (preferred.truncated) cutOff = candidate;
-    }
-    for (const m of sortedByDocPos) pushWithLeadingContainer(m.body, m.truncated);
+  const primaryTags: TagMatch[] = [];
+  const thinkingTags: TagMatch[] = [];
+  for (const m of tagMatches) {
+    if (isInsideSpan(m.start, m.end, thinkingSpans)) thinkingTags.push(m);
+    else primaryTags.push(m);
   }
+  const pushTagGroup = (
+    group: TagMatch[],
+    push: (s: string | null | undefined, truncated?: boolean) => Candidate | null,
+    trackCutOff: boolean,
+  ): void => {
+    if (group.length === 0) return;
+    const sortedByDocPos = [...group].sort((a, b) => a.start - b.start);
+    const preferred = pickLast ? [...group].sort((a, b) => a.end - b.end).pop() : sortedByDocPos[0];
+    if (preferred !== undefined) {
+      const candidate = pushBody(push, preferred.body, preferred.truncated);
+      if (trackCutOff && preferred.truncated) cutOff = candidate;
+    }
+    for (const m of sortedByDocPos) pushBody(push, m.body, m.truncated);
+  };
+  pushTagGroup(primaryTags, pushPrimary, true);
+  pushTagGroup(thinkingTags, pushDeferred, false);
 
   // Strategy 2: code fences in document order (labeled json/jsonc/json5 before bare).
   if (tryCodeFence) {
     const fences = findAllCodeFences(text);
-    // If tags were found, tags are the primary strategy and trailing unclosed
-    // fences are chatter; otherwise a cut-off fence is the truncated answer.
-    const hasTags = tagMatches.length > 0;
-    if (pickLast && !hasTags) {
-      const truncatedFence = fences.find((f) => f.truncated);
+    const primaryFences: FenceMatch[] = [];
+    const thinkingFences: FenceMatch[] = [];
+    for (const f of fences) {
+      if (isInsideSpan(f.start, f.end, thinkingSpans)) thinkingFences.push(f);
+      else primaryFences.push(f);
+    }
+    // If primary tags were found, tags are the primary strategy and trailing
+    // unclosed fences are chatter; otherwise a cut-off fence is the truncated answer.
+    const hasPrimaryTags = primaryTags.length > 0;
+    if (pickLast && !hasPrimaryTags) {
+      const truncatedFence = primaryFences.find((f) => f.truncated);
       if (truncatedFence !== undefined) {
-        const candidate = pushWithLeadingContainer(truncatedFence.body, true);
+        const candidate = pushBody(pushPrimary, truncatedFence.body, true);
         if (cutOff === null) cutOff = candidate;
       }
     }
-    for (const f of fences) {
-      const candidate = pushWithLeadingContainer(f.body, f.truncated);
-      if (f.truncated && !hasTags && cutOff === null) cutOff = candidate;
+    for (const f of primaryFences) {
+      const candidate = pushBody(pushPrimary, f.body, f.truncated);
+      if (f.truncated && !hasPrimaryTags && cutOff === null) cutOff = candidate;
     }
+    for (const f of thinkingFences) pushBody(pushDeferred, f.body, f.truncated);
   }
 
   // Strategy 3: bare balanced JSON runs.
@@ -205,20 +264,31 @@ function collectCandidates(
   // or repairable JSON too, so it only gets a turn after real-looking data.
   if (tryBareJson) {
     // A cut-off bare container is the answer only when nothing explicit (a
-    // tag or fence) came first; after one, it is trailing chatter.
-    const explicit = candidates.length > 0;
-    const prose: BareCandidate[] = [];
-    for (const b of findAllBareJson(text)) {
+    // tag or fence outside thinking) came first; after one, it is trailing chatter.
+    const explicit = primary.length > 0;
+    const primaryProse: BareCandidate[] = [];
+    const thinkingProse: BareCandidate[] = [];
+    for (const b of findAllBareJson(text, thinkingSpans)) {
+      const inThinking = isInsideSpan(b.start, b.end, thinkingSpans);
       if (isBracketedProse(b.text)) {
-        prose.push(b);
+        (inThinking ? thinkingProse : primaryProse).push(b);
         continue;
       }
-      const candidate = push(b.text, b.truncated);
-      if (b.tail && !explicit && cutOff === null) cutOff = candidate;
+      if (inThinking) {
+        pushDeferred(b.text, b.truncated);
+      } else {
+        const candidate = pushPrimary(b.text, b.truncated);
+        if (b.tail && !explicit && cutOff === null) cutOff = candidate;
+      }
     }
-    for (const b of prose) push(b.text, b.truncated);
+    for (const b of primaryProse) pushPrimary(b.text, b.truncated);
+    for (const b of thinkingProse) pushDeferred(b.text, b.truncated);
   }
 
+  const candidates = [...primary];
+  for (const candidate of deferred) {
+    if (!primarySeen.has(candidate.text)) candidates.push(candidate);
+  }
   return { candidates, cutOff };
 }
 
@@ -762,12 +832,55 @@ function findAllTagMatches(text: string, tags: readonly string[]): TagMatch[] {
 }
 
 /**
+ * Find closed reasoning/thinking tag spans (`<think>`, `<thinking>`,
+ * `<reasoning>`, `<thought>`, `<scratchpad>`), excluding any tag the caller
+ * explicitly asked to extract from.
+ */
+function findThinkingSpans(text: string, excludedTags: readonly string[]): JsonSpan[] {
+  if (!text.includes("<")) return [];
+  const excluded = new Set(excludedTags.map((t) => t.trim().toLowerCase()));
+  const spans: JsonSpan[] = [];
+  for (const tag of THINKING_TAGS) {
+    if (excluded.has(tag)) continue;
+    const openRe = new RegExp(`<${tag}(?:\\s[^<>]*)?>`, "gi");
+    const closeRe = new RegExp(`</${tag}\\s*>`, "gi");
+    let m = nextOpenTag(text, openRe);
+    while (m !== null) {
+      const bodyStart = m.index + m[0].length;
+      const close = findClosingTag(text, closeRe, bodyStart);
+      if (close === null) break;
+      // If an earlier unclosed mention like `I will <think> about it.\n<think>...</think>`
+      // precedes the real block, narrow the span to the innermost opening tag.
+      openRe.lastIndex = bodyStart;
+      let start = m.index;
+      for (
+        let next = nextOpenTag(text, openRe);
+        next !== null && next.index < close.start;
+        next = nextOpenTag(text, openRe)
+      ) {
+        start = next.index;
+      }
+      spans.push({ start, end: close.end });
+      openRe.lastIndex = close.end;
+      m = nextOpenTag(text, openRe);
+    }
+  }
+  return spans.length > 0 ? outermostSpans(spans) : spans;
+}
+
+function isInsideSpan(start: number, end: number, spans: readonly JsonSpan[]): boolean {
+  if (spans.length === 0) return false;
+  const enclosing = firstSpanEndingAtOrAfter(spans, start);
+  return enclosing !== undefined && enclosing.start <= start && end <= enclosing.end;
+}
+
+/**
  * Whether an unclosed tag or fence body holds JSON that stops mid-value, as
  * opposed to complete JSON whose closing delimiter was consumed by a stop sequence.
  */
 function isCutOffBody(body: string): boolean {
   let start = skipWhitespace(body, 0);
-  if (body.startsWith("```", start)) {
+  if (body.startsWith("```", start) || body.startsWith("~~~", start)) {
     const newline = body.indexOf("\n", start);
     if (newline === -1) return false;
     start = skipWhitespace(body, newline + 1);
@@ -857,6 +970,8 @@ interface FenceMatch {
   body: string;
   labeled: boolean;
   truncated: boolean;
+  start: number;
+  end: number;
 }
 
 function looksLikeFenceJsonBody(body: string): boolean {
@@ -869,15 +984,32 @@ function isClosingFenceLine(
   text: string,
   lineStart: number,
   lineEnd: number,
-  minTicks: number,
+  fenceChar: "`" | "~",
+  minLen: number,
 ): boolean {
   let i = lineStart;
   while (i < lineEnd && (text[i] === " " || text[i] === "\t")) i++;
-  const tickStart = i;
-  while (i < lineEnd && text[i] === "`") i++;
-  if (i - tickStart < minTicks) return false;
+  const runStart = i;
+  while (i < lineEnd && text[i] === fenceChar) i++;
+  if (i - runStart < minLen) return false;
   while (i < lineEnd && (text[i] === " " || text[i] === "\t")) i++;
   return i === lineEnd;
+}
+
+function nextFenceOpener(
+  text: string,
+  from: number,
+  lineEnd: number,
+): { start: number; char: "`" | "~" } | null {
+  const tickIdx = text.indexOf("```", from);
+  const tildeIdx = text.indexOf("~~~", from);
+  const validTick = tickIdx !== -1 && tickIdx < lineEnd ? tickIdx : -1;
+  const validTilde = tildeIdx !== -1 && tildeIdx < lineEnd ? tildeIdx : -1;
+  if (validTick === -1 && validTilde === -1) return null;
+  if (validTilde === -1 || (validTick !== -1 && validTick < validTilde)) {
+    return { start: validTick, char: "`" };
+  }
+  return { start: validTilde, char: "~" };
 }
 
 /**
@@ -885,14 +1017,20 @@ function isClosingFenceLine(
  *
  * Tracks open/close fence state so closing fences from non-JSON blocks (such as
  * ` ```python `) are never mis-paired as opening bare fences, supports 3+
- * backticks and JSON-family language tags (`json`, `jsonc`, `json5`, `jsonl`,
- * `ndjson`), handles inline fences on a single line, and detects unclosed
- * fences at EOF (stop sequence or token-limit truncation).
+ * backticks or tildes (`~~~`) and JSON-family language tags (`json`, `jsonc`,
+ * `json5`, `jsonl`, `ndjson`), handles inline fences on a single line, and
+ * detects unclosed fences at EOF (stop sequence or token-limit truncation).
  */
 function findAllCodeFences(text: string): FenceMatch[] {
   const labeled: FenceMatch[] = [];
   const bare: FenceMatch[] = [];
-  let openFence: { lang: string; fenceLen: number; bodyStart: number } | null = null;
+  let openFence: {
+    lang: string;
+    fenceChar: "`" | "~";
+    fenceLen: number;
+    openStart: number;
+    bodyStart: number;
+  } | null = null;
   let prevLineEnd = 0;
 
   let lineStart = 0;
@@ -905,13 +1043,25 @@ function findAllCodeFences(text: string): FenceMatch[] {
     const nextLineStart = hasNextLine ? nlIndex + 1 : text.length + 1;
 
     if (openFence !== null) {
-      if (isClosingFenceLine(text, lineStart, lineEnd, openFence.fenceLen)) {
+      if (isClosingFenceLine(text, lineStart, lineEnd, openFence.fenceChar, openFence.fenceLen)) {
         const bodyEnd = Math.max(openFence.bodyStart, prevLineEnd);
         const body = text.slice(openFence.bodyStart, bodyEnd);
         if (JSON_FENCE_LANGS.has(openFence.lang)) {
-          labeled.push({ body, labeled: true, truncated: false });
+          labeled.push({
+            body,
+            labeled: true,
+            truncated: false,
+            start: openFence.openStart,
+            end: lineEnd,
+          });
         } else if (openFence.lang === "") {
-          bare.push({ body, labeled: false, truncated: false });
+          bare.push({
+            body,
+            labeled: false,
+            truncated: false,
+            start: openFence.openStart,
+            end: lineEnd,
+          });
         }
         openFence = null;
       }
@@ -930,35 +1080,55 @@ function findAllCodeFences(text: string): FenceMatch[] {
 
     let pos = firstNonSpace;
     while (pos < lineEnd) {
-      const tickStart = text.indexOf("```", pos);
-      if (tickStart === -1 || tickStart >= lineEnd) break;
-      let tickEnd = tickStart + 3;
-      while (tickEnd < lineEnd && text[tickEnd] === "`") tickEnd++;
-      const fenceLen = tickEnd - tickStart;
-      const closingTicks = "`".repeat(fenceLen);
-      const rest = text.slice(tickEnd, lineEnd);
+      const opener = nextFenceOpener(text, pos, lineEnd);
+      if (opener === null) break;
+      const runStart = opener.start;
+      const fenceChar = opener.char;
+      let runEnd = runStart + 3;
+      while (runEnd < lineEnd && text[runEnd] === fenceChar) runEnd++;
+      const fenceLen = runEnd - runStart;
+      const closingRun = fenceChar.repeat(fenceLen);
+      const rest = text.slice(runEnd, lineEnd);
 
       const inlineJson = INLINE_JSON_FENCE_PREFIX.exec(rest);
       if (inlineJson !== null) {
-        const bodyStart = tickEnd + inlineJson[0].length;
-        const closeIdx = text.indexOf(closingTicks, bodyStart);
+        const bodyStart = runEnd + inlineJson[0].length;
+        const closeIdx = text.indexOf(closingRun, bodyStart);
         if (closeIdx !== -1 && closeIdx < lineEnd) {
-          labeled.push({ body: text.slice(bodyStart, closeIdx), labeled: true, truncated: false });
+          labeled.push({
+            body: text.slice(bodyStart, closeIdx),
+            labeled: true,
+            truncated: false,
+            start: runStart,
+            end: closeIdx + fenceLen,
+          });
           pos = closeIdx + fenceLen;
           continue;
         }
         break;
       }
 
-      if (text[tickEnd] === " " || text[tickEnd] === "\t") {
-        const closeIdx = text.indexOf(closingTicks, tickEnd + 1);
+      if (text[runEnd] === " " || text[runEnd] === "\t") {
+        const closeIdx = text.indexOf(closingRun, runEnd + 1);
         if (closeIdx !== -1 && closeIdx < lineEnd) {
-          bare.push({ body: text.slice(tickEnd + 1, closeIdx), labeled: false, truncated: false });
+          bare.push({
+            body: text.slice(runEnd + 1, closeIdx),
+            labeled: false,
+            truncated: false,
+            start: runStart,
+            end: closeIdx + fenceLen,
+          });
           pos = closeIdx + fenceLen;
           continue;
         }
-        if (hasNextLine && tickStart === firstNonSpace && rest.trim().length === 0) {
-          openFence = { lang: "", fenceLen, bodyStart: nextLineStart };
+        if (hasNextLine && runStart === firstNonSpace && rest.trim().length === 0) {
+          openFence = {
+            lang: "",
+            fenceChar,
+            fenceLen,
+            openStart: runStart,
+            bodyStart: nextLineStart,
+          };
         }
         break;
       }
@@ -966,13 +1136,19 @@ function findAllCodeFences(text: string): FenceMatch[] {
       const infoMatch = BLOCK_FENCE_INFO.exec(rest);
       if (infoMatch !== null && hasNextLine) {
         const lang = (infoMatch[1] ?? "").toLowerCase();
-        if (tickStart === firstNonSpace || JSON_FENCE_LANGS.has(lang)) {
-          openFence = { lang, fenceLen, bodyStart: nextLineStart };
+        if (runStart === firstNonSpace || JSON_FENCE_LANGS.has(lang)) {
+          openFence = {
+            lang,
+            fenceChar,
+            fenceLen,
+            openStart: runStart,
+            bodyStart: nextLineStart,
+          };
           break;
         }
       }
 
-      pos = tickEnd;
+      pos = runEnd;
     }
 
     prevLineEnd = lineEnd;
@@ -982,11 +1158,23 @@ function findAllCodeFences(text: string): FenceMatch[] {
   if (openFence !== null) {
     const body = text.slice(openFence.bodyStart);
     if (JSON_FENCE_LANGS.has(openFence.lang)) {
-      labeled.push({ body, labeled: true, truncated: isCutOffBody(body) });
+      labeled.push({
+        body,
+        labeled: true,
+        truncated: isCutOffBody(body),
+        start: openFence.openStart,
+        end: text.length,
+      });
     } else if (openFence.lang === "") {
       const truncated = isCutOffBody(body);
       if (truncated || looksLikeFenceJsonBody(body)) {
-        bare.push({ body, labeled: false, truncated });
+        bare.push({
+          body,
+          labeled: false,
+          truncated,
+          start: openFence.openStart,
+          end: text.length,
+        });
       }
     }
   }
@@ -1107,17 +1295,21 @@ function stepScan(
 
 interface BareCandidate {
   text: string;
+  start: number;
+  end: number;
   /** The cut-off container itself, or a fragment inside it. */
   truncated: boolean;
   /** The cut-off container itself. */
   tail: boolean;
 }
 
-function findAllBareJson(text: string): BareCandidate[] {
+function findAllBareJson(text: string, thinkingSpans: readonly JsonSpan[] = []): BareCandidate[] {
   const { spans, openStarts } = findClosedBareJson(text, scanBareJson(text, true));
-  const tail = truncatedTail(text, openStarts, spans);
+  const tail = truncatedTail(text, openStarts, spans, thinkingSpans);
   return withTruncatedTail(spans, tail).map((span) => ({
     text: text.slice(span.start, span.end + 1),
+    start: span.start,
+    end: span.end + 1,
     truncated: tail !== null && span.start >= tail.start,
     tail: span === tail,
   }));
@@ -1132,8 +1324,12 @@ function truncatedTail(
   text: string,
   openStarts: readonly number[],
   closed: readonly JsonSpan[],
+  thinkingSpans: readonly JsonSpan[],
 ): JsonSpan | null {
   for (const start of openStarts) {
+    // An unclosed opener inside a closed `<thinking>...</thinking>` block was
+    // abandoned during reasoning, not cut off by a token limit at EOF.
+    if (isInsideSpan(start, start + 1, thinkingSpans)) continue;
     if (!looksLikeJsonStart(text, start)) continue;
     // `see [\n{...}\nThanks` is prose around one complete container, not a
     // truncated array: only whitespace or other open brackets precede the
