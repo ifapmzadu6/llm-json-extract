@@ -94,7 +94,7 @@ And there's a quality angle: forcing a model into JSON-only output often **hurts
 - 🎯 **Example-echo safe** — `pickLast` grabs the *final* `<result>` block, not the example the model copied from your prompt
 - 🩹 **Repairs almost-JSON** — trailing commas, single quotes, comments, unquoted keys, and unclosed containers via built-in repair
 - ✂️ **Truncation-aware** — output cut off by a token limit fails loudly with `truncated: true` instead of yielding partial data (opt in to repairing it with `allowTruncated`)
-- ✅ **Bring your own validator** — pass a zod schema directly, or any `(unknown) => T` function (valibot, arktype, hand-rolled)
+- ✅ **Bring your own validator** — pass zod, valibot, arktype, or any [Standard Schema](https://standardschema.dev/) / `.parse()` / `(unknown) => T` validator directly
 - 🖥️ **`npx llm-json-extract` CLI included** — pipe `claude -p` / `codex exec` output straight through, zero glue code
 - 🪶 **Tiny & dependable** — zero runtime dependencies, ESM + CJS, full TypeScript types, tree-shakeable
 - 🧯 **Typed errors** — `LlmJsonExtractError` tells you *which stage* failed (`extract` / `parse` / `validate`) and hands you the raw text for debugging
@@ -175,20 +175,21 @@ Real model output is messy in predictable ways. All of these extract cleanly wit
 
 ### `extractJsonWith` — extract, parse, validate
 
-Accepts **anything with a `.parse(unknown) => T` method** (zod schemas work as-is) or **any plain function** `(unknown) => T` that throws on bad input:
+Accepts **anything with a `.parse(unknown) => T` method** (zod), **any synchronous [Standard Schema v1](https://standardschema.dev/) schema** (valibot, arktype, zod, etc.), or **any plain function** `(unknown) => T` that throws on bad input:
 
 ```ts
 // zod — pass the schema directly
 const user = extractJsonWith(text, UserSchema);
 
-// valibot
+// valibot (Standard Schema v1) — pass the schema directly
 import * as v from "valibot";
-const user = extractJsonWith(text, (x) => v.parse(UserSchema, x));
+const UserSchema = v.object({ name: v.string(), age: v.number() });
+const user = extractJsonWith(text, UserSchema);
 
-// arktype
+// arktype (Standard Schema v1) — pass the schema directly
 import { type } from "arktype";
 const User = type({ name: "string", age: "number" });
-const user = extractJsonWith(text, (x) => User.assert(x));
+const user = extractJsonWith(text, User);
 
 // no library at all
 const user = extractJsonWith(text, (x) => {
@@ -377,8 +378,8 @@ Details worth knowing:
 - `//` and `/* */` glued to a word or colon (`http://…`, `src/*`) are treated as text rather than comments.
 - The bare-JSON scanner respects strings delimited by double, single, or smart quotes, escapes, and `//` / `/* */` comments, so braces and comment markers inside quoted values stay inside the candidate.
 - When an unmatched quote requires recovery, containers that parse without completing unmatched quotes or brackets are preserved as whole candidates. Recovery may select an enclosing parent, but cannot replace a complete container with an internal fragment. Raw candidates remain unchanged, including with `repair: false`.
-- Fence parsing follows CommonMark closing rules — a ```` ``` ```` inside a JSON string won't terminate the block.
-- Extraction uses bounded scans; bare-candidate recovery also checks disjoint containers and sorts candidate spans. The fence regexes were specifically hardened against ReDoS.
+- Fence parsing uses a linear-time CommonMark-aware scanner — a ```` ``` ```` inside a JSON string won't terminate the block, non-JSON fences (like ` ```python `) are skipped without mis-pairing, `jsonc` / `json5` / `jsonl` / `ndjson` and 4+ backtick fences are recognized, and cut-off fences at EOF are detected.
+- Extraction uses linear-time bounded scans; bare-candidate recovery also checks disjoint containers and sorts candidate spans.
 - The independent built-in repairer covers the documented regular-parser categories from `jsonrepair` 3.15, including HTML-encoded quotes. Severely ambiguous malformed inputs can still be interpreted differently.
 - There is no streaming repair API: this project extracts candidates from complete text, so streamed input must be buffered first.
 
