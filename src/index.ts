@@ -356,11 +356,9 @@ export function extractJson(text: string, options: ExtractOptions = {}): unknown
   // Two-pass: prefer object/array results over primitives, because repair can
   // turn bare words ("nope") into JSON strings, which would mask a
   // later candidate that holds the real structured answer.
-  let lastError: unknown;
-  let lastCandidate: string | null = null;
+  let firstError: { error: unknown; extracted: string } | undefined;
   let primitiveFallback: { value: unknown; extracted: string } | undefined;
   for (const candidate of candidates) {
-    lastCandidate = candidate;
     const parsed = tryParse(candidate, repair);
     if (parsed.ok) {
       if (isStructured(parsed.value)) return parsed.value;
@@ -369,17 +367,20 @@ export function extractJson(text: string, options: ExtractOptions = {}): unknown
       }
       continue;
     }
-    lastError = parsed.error;
+    if (firstError === undefined) {
+      firstError = { error: parsed.error, extracted: candidate };
+    }
   }
   if (primitiveFallback !== undefined) return primitiveFallback.value;
+  const error = firstError?.error;
   throw new LlmJsonExtractError({
     message: `JSON.parse failed for all candidates: ${
-      lastError instanceof Error ? lastError.message : String(lastError)
+      error instanceof Error ? error.message : String(error)
     }`,
     stage: "parse",
     raw: text,
-    extracted: lastCandidate,
-    cause: lastError,
+    extracted: firstError?.extracted ?? null,
+    cause: error,
   });
 }
 

@@ -40,7 +40,14 @@ const ARRAY_VALUE_START =
 
 export function skipWhitespace(text: string, start: number): number {
   let i = start;
-  while (i < text.length && /\s/.test(text[i] ?? "")) i++;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== undefined && (/\s/.test(ch) || ch === "\u180e" || ch === "\u200b")) {
+      i++;
+    } else {
+      break;
+    }
+  }
   return i;
 }
 
