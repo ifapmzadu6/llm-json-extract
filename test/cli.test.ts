@@ -50,7 +50,10 @@ describe("parseCliArgs", () => {
     expect(() => parseCliArgs(["--nope"])).toThrow(CliUsageError);
     expect(() => parseCliArgs(["--tag"])).toThrow(CliUsageError);
     expect(() => parseCliArgs(["--tag", "--raw"])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(["--tag", ""])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(["-t", "   "])).toThrow(CliUsageError);
     expect(() => parseCliArgs(["--tag="])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(["--tag=   "])).toThrow(CliUsageError);
     expect(() => parseCliArgs(["a.txt", "b.txt"])).toThrow(CliUsageError);
     expect(() => parseCliArgs(["--raw", "--pretty"])).toThrow(CliUsageError);
   });

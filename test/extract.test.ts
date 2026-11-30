@@ -1160,6 +1160,59 @@ describe("prose and truncation around the answer", () => {
         tags: ["thinking"],
       }),
     ).toEqual({ wanted: true });
+
+    // Nested thinking blocks stay grouped so draft JSON after an inner close is still deferred.
+    expect(
+      extractJson(
+        '<thinking>outer <thinking>inner</thinking> still {"draft": 0}</thinking>\n{"real": 1}',
+      ),
+    ).toEqual({ real: 1 });
+  });
+
+  it("handles leading comments and code fences before literal closing tags or truncation", () => {
+    const commentWithClosingTag =
+      '<result>\n// comment\n{"msg": "literal </result> inside"}\n</result>';
+    expect(extractJson(commentWithClosingTag, { tryBareJson: false })).toEqual({
+      msg: "literal </result> inside",
+    });
+
+    const fenceWithClosingTag =
+      '<result>\n```json\n{"msg": "literal </result> inside"}\n```\n</result>';
+    expect(extractJson(fenceWithClosingTag, { tryBareJson: false })).toEqual({
+      msg: "literal </result> inside",
+    });
+
+    const truncatedAfterComment = '<result>\n// comment\n{"a": [1, 2';
+    expect(() => extractJson(truncatedAfterComment)).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(extractJson(truncatedAfterComment, allowTruncated)).toEqual({ a: [1, 2] });
+
+    const truncatedAfterProse = '<result>\nHere is the JSON:\n{"a": [1, 2';
+    expect(() => extractJson(truncatedAfterProse)).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(extractJson(truncatedAfterProse, allowTruncated)).toEqual({ a: [1, 2] });
+  });
+
+  it("keeps braces and closing tags inside Python triple-quoted strings intact", () => {
+    const bareTriple = 'Here is bare JSON: {"code": """say "a}b" ok"""} done.';
+    expect(extractJson(bareTriple)).toEqual({ code: 'say "a}b" ok' });
+
+    const tagTriple = '<result>{"code": """say "</result>" ok"""}</result>';
+    expect(extractJson(tagTriple, { tryBareJson: false })).toEqual({
+      code: 'say "</result>" ok',
+    });
+  });
+
+  it("extracts leading JSON even when trailing prose inside a tag ends with a bracket", () => {
+    expect(
+      extractJson('<result>\n{"a": 1}\nNote: see [1]</result>', { tryBareJson: false }),
+    ).toEqual({ a: 1 });
+
+    expect(
+      extractJson('Earlier {"wrong": 0}\n<result>\n{"a": 1}\nNote: see {"b": 2}</result>'),
+    ).toEqual({ a: 1 });
   });
 
   it("extracts JSON preceded by prose inside a tag or fence body", () => {
