@@ -104,14 +104,14 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       args.allowTruncated = true;
     } else if (arg === "-t" || arg === "--tag") {
       const value = argv[i + 1];
-      if (value === undefined || value.startsWith("-")) {
+      if (value === undefined || value.trim().length === 0 || value.startsWith("-")) {
         throw new CliUsageError(`${arg} requires a tag name`);
       }
       args.tags.push(value);
       i++;
     } else if (arg.startsWith("--tag=")) {
       const value = arg.slice("--tag=".length);
-      if (value.length === 0) throw new CliUsageError("--tag requires a tag name");
+      if (value.trim().length === 0) throw new CliUsageError("--tag requires a tag name");
       args.tags.push(value);
     } else if (arg.startsWith("-") && arg !== "-") {
       throw new CliUsageError(`unknown option: ${arg}`);

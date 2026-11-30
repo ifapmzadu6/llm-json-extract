@@ -397,6 +397,18 @@ class JsonRepairParser {
     if (openingQuote === undefined || !isQuote(openingQuote)) {
       throw this.syntaxError("Expected a string");
     }
+    if (
+      !escapedBoundary &&
+      !openedByEntity &&
+      (openingQuote === '"' || openingQuote === "'") &&
+      this.input[this.position + 1] === openingQuote &&
+      this.input[this.position + 2] === openingQuote
+    ) {
+      const afterTriple = this.input[this.position + 3];
+      if (afterTriple !== undefined && !":,}]".includes(afterTriple)) {
+        return this.parseTripleQuotedString(openingQuote);
+      }
+    }
     const quoteFamily = closingQuotesFor(openingQuote);
     this.position += escapedBoundary ? 2 : openedByEntity ? openingEntity.length : 1;
 
@@ -466,6 +478,33 @@ class JsonRepairParser {
       this.position++;
     }
 
+    this.missingCloser("quote");
+    return trimJsonWhitespaceEnd(value);
+  }
+
+  private parseTripleQuotedString(quote: string): string {
+    const delimiter = quote.repeat(3);
+    this.position += 3;
+    let value = "";
+    while (!this.atEnd()) {
+      if (this.input.startsWith(delimiter, this.position)) {
+        if (value.length > 0 && this.input[this.position + 3] === quote) {
+          value += quote;
+          this.position++;
+          continue;
+        }
+        this.position += 3;
+        return value;
+      }
+      const char = this.peek();
+      if (char === undefined) break;
+      if (char === "\\") {
+        value += this.parseEscapeSequence();
+        continue;
+      }
+      value += char;
+      this.position++;
+    }
     this.missingCloser("quote");
     return trimJsonWhitespaceEnd(value);
   }

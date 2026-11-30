@@ -34,8 +34,10 @@ const prose = fc.string({
 const wrappers = [
   (j: string) => `<result>${j}</result>`,
   (j: string) => `<result>\n${j}\n</result>`,
+  (j: string) => `<think>draft {"draft": true}</think>\n<result>${j}</result>`,
   (j: string) => `\`\`\`json\n${j}\n\`\`\``,
   (j: string) => `\`\`\`\n${j}\n\`\`\``,
+  (j: string) => `~~~json\n${j}\n~~~`,
   (j: string) => j,
 ];
 
@@ -94,8 +96,14 @@ describe("properties", () => {
       ..."{}[]\"'`’‘“”:,/\\*<>\n\t abtrunelsfNo0123456789.-+e#&;",
       "<result>",
       "</result>",
+      "<think>",
+      "</think>",
       "```json\n",
       "```",
+      "~~~json\n",
+      "~~~",
+      '"""',
+      "'''",
       "&quot;",
       "//",
       "/*",
@@ -105,6 +113,9 @@ describe("properties", () => {
       "None",
       "undefined",
       "\\u12",
+      "\\u{1F600}",
+      "\\x27",
+      "new Date(",
       "NumberLong(",
     );
     fc.assert(

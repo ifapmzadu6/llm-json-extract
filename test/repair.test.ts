@@ -237,4 +237,17 @@ describe("jsonrepair-compatible quote handling", () => {
       label: "new feature",
     });
   });
+
+  it("repairs Python-style triple-quoted strings (\"\"\"...\"\"\" and '''...''')", () => {
+    expect(JSON.parse(repairJson('{"code": """hello\nworld"""}'))).toEqual({
+      code: "hello\nworld",
+    });
+    expect(JSON.parse(repairJson("{'code': '''hello\nworld'''}"))).toEqual({
+      code: "hello\nworld",
+    });
+    expect(JSON.parse(repairJson('{"q": """say "hi" ok""""}'))).toEqual({
+      q: 'say "hi" ok"',
+    });
+    expect(JSON.parse(repairJson('{"empty": """"""}'))).toEqual({ empty: "" });
+  });
 });
