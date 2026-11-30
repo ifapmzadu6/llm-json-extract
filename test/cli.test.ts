@@ -32,6 +32,9 @@ describe("parseCliArgs", () => {
     );
     expect(parseCliArgs(["-h"])).toEqual(args({ help: true }));
     expect(parseCliArgs(["-V"])).toEqual(args({ version: true }));
+    expect(parseCliArgs(["--raw", "--pretty", "--help"])).toEqual(
+      args({ raw: true, pretty: true, help: true }),
+    );
   });
 
   it("collects repeated --tag values in all three spellings", () => {

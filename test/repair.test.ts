@@ -265,4 +265,13 @@ describe("jsonrepair-compatible quote handling", () => {
       ok: true,
     });
   });
+
+  it("repairs extra object commas, slashes in unquoted keys, and \\0 / \\v escapes", () => {
+    expect(JSON.parse(repairJson("{,,a: 1,, b: 2,,}"))).toEqual({ a: 1, b: 2 });
+    expect(JSON.parse(repairJson("{a/b: 1, c/*comment*/: 2}"))).toEqual({ "a/b": 1, c: 2 });
+    expect(JSON.parse(repairJson(String.raw`{"a": "x\0y", "b": "x\vy"}`))).toEqual({
+      a: "x\0y",
+      b: "x\vy",
+    });
+  });
 });

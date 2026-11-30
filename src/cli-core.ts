@@ -120,7 +120,7 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       args.file = arg;
     }
   }
-  if (args.raw && args.pretty) {
+  if (!args.help && !args.version && args.raw && args.pretty) {
     throw new CliUsageError("--raw and --pretty cannot be combined");
   }
   return args;

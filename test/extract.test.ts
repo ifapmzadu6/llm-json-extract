@@ -1283,4 +1283,19 @@ describe("prose and truncation around the answer", () => {
       expect(extractJson(text, allowTruncated)).toEqual(expected);
     }
   });
+
+  it("reports the preferred candidate when all candidates fail JSON.parse in extractJson", () => {
+    expect(() => extractJson("<result>{bad}</result> [Thinking]", { repair: false })).toThrow(
+      expect.objectContaining({
+        stage: "parse",
+        extracted: "{bad}",
+      }),
+    );
+  });
+
+  it("handles zero-width spaces around tagged JSON containing a literal closing tag", () => {
+    expect(
+      extractJson('<result>\u200b{"msg": "</result>"}\u200b</result>', { tryBareJson: false }),
+    ).toEqual({ msg: "</result>" });
+  });
 });

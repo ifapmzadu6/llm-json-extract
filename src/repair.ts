@@ -23,6 +23,7 @@ const ESCAPE_CHARACTERS: ReadonlyMap<string, string> = new Map([
   ["n", "\n"],
   ["r", "\r"],
   ["t", "\t"],
+  ["v", "\v"],
 ]);
 const MAX_NESTING_DEPTH = 2048;
 const KEYWORDS: ReadonlyArray<readonly [string, string]> = [
@@ -216,7 +217,7 @@ class JsonRepairParser {
 
       while (true) {
         this.skipIgnorable();
-        if (entries.length === 0 && this.peek() === ",") {
+        while (this.peek() === ",") {
           this.position++;
           this.skipIgnorable();
         }
@@ -375,7 +376,10 @@ class JsonRepairParser {
     const start = this.position;
     while (!this.atEnd()) {
       const char = this.peek();
-      if (char === undefined || isQuote(char) || ":,{}[]/\n\r".includes(char)) {
+      if (char === undefined || isQuote(char) || ":,{}[]\n\r".includes(char)) {
+        break;
+      }
+      if (char === "/" && (this.peek(1) === "/" || this.peek(1) === "*")) {
         break;
       }
       this.position++;
@@ -629,6 +633,14 @@ class JsonRepairParser {
       if (/^[\da-fA-F]{2}$/.test(hex)) {
         this.position += 3;
         return String.fromCharCode(Number.parseInt(hex, 16));
+      }
+    }
+
+    if (escaped === "0") {
+      const next = this.peek(1);
+      if (next === undefined || next < "0" || next > "7") {
+        this.position++;
+        return "\0";
       }
     }
 
