@@ -9,6 +9,7 @@ const JSON_FENCE_LANGS: ReadonlySet<string> = new Set([
   "ndjson",
 ]);
 const BLOCK_FENCE_INFO = /^([A-Za-z0-9_+-]*)[ \t]*$/;
+const INFO_STRING_LANG = /^([A-Za-z0-9_+-]*)(?:$|[ \t:{])/;
 const INLINE_JSON_FENCE_PREFIX = /^(?:json(?:c|5|l)?|ndjson)[ \t]/i;
 
 export interface FenceMatch {
@@ -150,6 +151,22 @@ export function findAllCodeFences(text: string): FenceMatch[] {
           pos = closeIdx + fenceLen;
           continue;
         }
+        // No inline close on this line: if at start of line with no backticks in
+        // the info string (e.g. ` ```json title="out.json"`), open a block fence.
+        if (
+          hasNextLine &&
+          runStart === firstNonSpace &&
+          !(fenceChar === "`" && rest.includes("`"))
+        ) {
+          const langMatch = INFO_STRING_LANG.exec(rest);
+          openFence = {
+            lang: (langMatch?.[1] ?? "").toLowerCase(),
+            fenceChar,
+            fenceLen,
+            openStart: runStart,
+            bodyStart: nextLineStart,
+          };
+        }
         break;
       }
 
@@ -178,18 +195,32 @@ export function findAllCodeFences(text: string): FenceMatch[] {
         break;
       }
 
-      const infoMatch = BLOCK_FENCE_INFO.exec(rest);
-      if (infoMatch !== null && hasNextLine) {
-        const lang = (infoMatch[1] ?? "").toLowerCase();
-        if (runStart === firstNonSpace || JSON_FENCE_LANGS.has(lang)) {
-          openFence = {
-            lang,
-            fenceChar,
-            fenceLen,
-            openStart: runStart,
-            bodyStart: nextLineStart,
-          };
-          break;
+      if (hasNextLine && !(fenceChar === "`" && rest.includes("`"))) {
+        if (runStart === firstNonSpace) {
+          const langMatch = INFO_STRING_LANG.exec(rest);
+          if (langMatch !== null) {
+            openFence = {
+              lang: (langMatch[1] ?? "").toLowerCase(),
+              fenceChar,
+              fenceLen,
+              openStart: runStart,
+              bodyStart: nextLineStart,
+            };
+            break;
+          }
+        } else {
+          const infoMatch = BLOCK_FENCE_INFO.exec(rest);
+          const lang = (infoMatch?.[1] ?? "").toLowerCase();
+          if (infoMatch !== null && JSON_FENCE_LANGS.has(lang)) {
+            openFence = {
+              lang,
+              fenceChar,
+              fenceLen,
+              openStart: runStart,
+              bodyStart: nextLineStart,
+            };
+            break;
+          }
         }
       }
 
