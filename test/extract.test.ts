@@ -1256,4 +1256,31 @@ describe("prose and truncation around the answer", () => {
       expect(performance.now() - start).toBeLessThan(1_000);
     }
   });
+
+  it("handles fenced blocks with CommonMark info strings (attributes / filenames)", () => {
+    expect(extractJson('```json title="out.json"\n{"a": 1}\n```', { tryBareJson: false })).toEqual({
+      a: 1,
+    });
+    expect(extractJson('```json:result.json\n{"a": 2}\n```', { tryBareJson: false })).toEqual({
+      a: 2,
+    });
+    const withPythonMeta =
+      '```python title="a.py"\nx = {"wrong": 1}\n```\nHello\n```json title="b.json"\n{"right": 2}\n```';
+    expect(extractJsonCandidates(withPythonMeta, { tryBareJson: false })).toEqual(['{"right": 2}']);
+    expect(extractJson(withPythonMeta)).toEqual({ right: 2 });
+  });
+
+  it("detects truncated bare arrays starting with Python literals, leading plus, or leading decimals", () => {
+    for (const [text, expected] of [
+      ["Here: [True, False", [true, false]],
+      ["Here: [None, 1", [null, 1]],
+      ["Here: [+42, 1", [42, 1]],
+      ["Here: [.5, 1", [0.5, 1]],
+    ] as const) {
+      expect(() => extractJson(text)).toThrow(
+        expect.objectContaining({ stage: "extract", truncated: true }),
+      );
+      expect(extractJson(text, allowTruncated)).toEqual(expected);
+    }
+  });
 });

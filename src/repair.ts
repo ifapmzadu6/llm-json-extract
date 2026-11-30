@@ -192,7 +192,8 @@ class JsonRepairParser {
       return this.parseString();
     }
     if (char === "/" && this.peek(1) !== "/" && this.peek(1) !== "*") {
-      return JSON.stringify(this.parseRegularExpression());
+      const regex = this.tryParseRegularExpression();
+      if (regex !== null) return regex;
     }
 
     const functionValue = this.tryParseFunctionCall();
@@ -790,18 +791,52 @@ class JsonRepairParser {
     return value;
   }
 
-  private parseRegularExpression(): string {
+  private tryParseRegularExpression(): string | null {
     const start = this.position;
-    this.position++;
+    let cursor = start + 1;
     let escaped = false;
-    while (!this.atEnd()) {
-      const char = this.peek();
-      this.position++;
-      if (char === "/" && !escaped) break;
-      escaped = char === "\\" && !escaped;
-      if (char !== "\\") escaped = false;
+    let inCharClass = false;
+    let closed = false;
+    while (cursor < this.input.length) {
+      const char = this.input[cursor]!;
+      if (char === "\n" || char === "\r") return null;
+      cursor++;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (char === "[") {
+        inCharClass = true;
+        continue;
+      }
+      if (char === "]") {
+        inCharClass = false;
+        continue;
+      }
+      if (char === "/" && !inCharClass) {
+        closed = true;
+        break;
+      }
     }
-    return this.input.slice(start, this.position);
+    if (!closed) return null;
+    while (cursor < this.input.length && isRegexFlag(this.input[cursor])) cursor++;
+    // If followed by another `/` or non-boundary char (e.g. `/usr/local/bin`),
+    // treat this as an unquoted path/value rather than a JS regex literal.
+    const next = this.input[cursor];
+    if (
+      next !== undefined &&
+      !isWhitespace(next) &&
+      !",}]".includes(next) &&
+      !(this.functionCallDepth > 0 && next === ")")
+    ) {
+      return null;
+    }
+    this.position = cursor;
+    return JSON.stringify(this.input.slice(start, cursor));
   }
 
   private skipEllipsis(): boolean {
@@ -1044,6 +1079,10 @@ function isQuote(char: string | undefined): boolean {
 
 function isDigit(char: string | undefined): boolean {
   return char !== undefined && char >= "0" && char <= "9";
+}
+
+function isRegexFlag(char: string | undefined): boolean {
+  return char !== undefined && "dgimsuvy".includes(char);
 }
 
 function isIdentifierStart(char: string | undefined): boolean {

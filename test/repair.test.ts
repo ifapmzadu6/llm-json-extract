@@ -250,4 +250,19 @@ describe("jsonrepair-compatible quote handling", () => {
     });
     expect(JSON.parse(repairJson('{"empty": """"""}'))).toEqual({ empty: "" });
   });
+
+  it("repairs JS regex literals with flags and unquoted Unix paths without corrupting adjacent fields", () => {
+    expect(
+      JSON.parse(repairJson("{pattern: /[a-z]{1,3}/gi, slashClass: /[a/b]+/i, ok: true}")),
+    ).toEqual({
+      pattern: "/[a-z]{1,3}/gi",
+      slashClass: "/[a/b]+/i",
+      ok: true,
+    });
+    expect(JSON.parse(repairJson("{path: /usr/local/bin, root: /, ok: true}"))).toEqual({
+      path: "/usr/local/bin",
+      root: "/",
+      ok: true,
+    });
+  });
 });
