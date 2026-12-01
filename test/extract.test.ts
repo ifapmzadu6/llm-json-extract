@@ -1250,6 +1250,7 @@ describe("prose and truncation around the answer", () => {
       "<think ".repeat(20_000),
       `${"<think> ".repeat(20_000)}</think>`,
       "~~~json\n".repeat(20_000),
+      `${"a\n".repeat(50_000)}\`\`\`json\n{"ok":true}\n\`\`\``,
     ]) {
       const start = performance.now();
       extractJsonCandidates(evil, { tryBareJson: false });
@@ -1268,6 +1269,10 @@ describe("prose and truncation around the answer", () => {
       '```python title="a.py"\nx = {"wrong": 1}\n```\nHello\n```json title="b.json"\n{"right": 2}\n```';
     expect(extractJsonCandidates(withPythonMeta, { tryBareJson: false })).toEqual(['{"right": 2}']);
     expect(extractJson(withPythonMeta)).toEqual({ right: 2 });
+
+    expect(extractJson('``` json\n{"a": 3}\n```', { tryBareJson: false })).toEqual({ a: 3 });
+    const withSpacedPython = '``` python\nx = 1\n```\nHello\n``` json\n{"a": 4}\n```';
+    expect(extractJsonCandidates(withSpacedPython, { tryBareJson: false })).toEqual(['{"a": 4}']);
   });
 
   it("detects truncated bare arrays starting with Python literals, leading plus, or leading decimals", () => {
@@ -1297,5 +1302,250 @@ describe("prose and truncation around the answer", () => {
     expect(
       extractJson('<result>\u200b{"msg": "</result>"}\u200b</result>', { tryBareJson: false }),
     ).toEqual({ msg: "</result>" });
+  });
+
+  it("detects truncation when an unclosed tag has leading prose before a cut-off fence", () => {
+    const cutWithExample =
+      '<result>{"score": 0}</result>\n<result>\nHere:\n```json\n{"score": 8, "text": "cut';
+    expect(() => extractJson(cutWithExample)).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(
+      extractJson(cutWithExample, {
+        allowTruncated: true,
+        tryCodeFence: false,
+        tryBareJson: false,
+      }),
+    ).toEqual({ score: 8, text: "cut" });
+  });
+
+  it("ignores quoted thinking-tag mentions inside an active thinking block", () => {
+    const quotedClose =
+      '<thinking>Never output "</thinking>" directly. Draft: {"wrong": 1}</thinking>\n{"real": 2}';
+    expect(extractJson(quotedClose)).toEqual({ real: 2 });
+
+    const quotedOpen =
+      '<thinking>Draft: {"wrong": 1}. Remember to use "<thinking>" carefully.</thinking>\n{"real": 2}';
+    expect(extractJson(quotedOpen)).toEqual({ real: 2 });
+  });
+
+  it("accepts readonly tag tuples (as const) in ExtractOptions", () => {
+    const tags = ["answer", "final"] as const;
+    expect(extractJson('<final>{"ok": true}</final>', { tags })).toEqual({ ok: true });
+  });
+
+  it("does not let an empty tag mask a subsequent truncated code fence", () => {
+    const emptyTagThenCutFence =
+      '<result>   </result>\nExample:\n```json\n{"score": 0}\n```\nAnswer:\n```json\n{"score": 8, "reason": "cut off';
+    expect(() => extractJson(emptyTagThenCutFence)).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(extractJson(emptyTagThenCutFence, { allowTruncated: true })).toEqual({
+      score: 8,
+      reason: "cut off",
+    });
+  });
+
+  it("handles prompt-prefilled </think> blocks and stray mid-line <think> mentions", () => {
+    // DeepSeek-R1 / QwQ templates prefill `<think>\n` so output only has `</think>`.
+    expect(extractJson('Let me think.\nDraft: {"score": 0}\n</think>\n{"score": 9}')).toEqual({
+      score: 9,
+    });
+    expect(
+      extractJson(
+        'Let me think.\n```json\n{"score": 0}\n```\n</think>\n```json\n{"score": 9}\n```',
+      ),
+    ).toEqual({ score: 9 });
+    // Still falls back inside prefilled thinking block if nothing follows `</think>`.
+    expect(extractJson('Draft: {"only": 1}\n</think>\nDone.')).toEqual({ only: 1 });
+    // Literal `</think>` inside a JSON string does not treat earlier JSON as thinking.
+    expect(extractJson('{"first": 1}\n{"html": "close with </think> tag"}')).toEqual({ first: 1 });
+
+    // Unclosed mid-line prose `<think>` inside a real `<think>...</think>` block does not expose earlier drafts.
+    expect(
+      extractJson('<think>\nDraft: {"wrong": 1}. I should <think> harder.\n</think>\n{"real": 2}'),
+    ).toEqual({ real: 2 });
+    // Unclosed mid-line prose `<think>` before a real `<think>...</think>` block does not swallow JSON between them.
+    expect(
+      extractJson(
+        'I will <think> about it.\n{"real": 1}\n<think>Draft: {"wrong": 2}</think>\n{"final": 3}',
+      ),
+    ).toEqual({ real: 1 });
+  });
+
+  it("detects truncated JSONC containers with leading comments and Python-prefixed arrays", () => {
+    expect(() => extractJson('{\n  // generated\n  "score": 8, "reason": "cut')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(() => extractJson('[\n  /* items */\n  {"id": 1, "name": "cut')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(() => extractJson('[r"C:\\Users\\alice')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(extractJsonCandidates("Items: [b'hello', b'world'] and {\"other\": 1}")).toEqual([
+      "[b'hello', b'world']",
+      '{"other": 1}',
+    ]);
+  });
+
+  it("reports the preferred primitive candidate when all primitives fail validation", () => {
+    expect(() =>
+      extractJsonWith("<result>42</result> <result>99</result>", () => {
+        throw new Error("expected object");
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        stage: "validate",
+        extracted: "99",
+      }),
+    );
+  });
+
+  it("handles many unclosed brackets before closed containers in linear time", () => {
+    const evil = `${'[{"a":1} '.repeat(15_000)}x`;
+    const start = performance.now();
+    const candidates = extractJsonCandidates(evil, { tryCodeFence: false });
+    expect(candidates.length).toBeGreaterThan(0);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
+  it("extracts bare JSON containing JS regex literals with brackets or quotes in linear time", () => {
+    expect(extractJson('Config: {"re": /}/g, "ok": true}')).toEqual({ re: "/}/g", ok: true });
+    expect(extractJson('Config: {"re": /[\'"]/g, "ok": true}')).toEqual({
+      re: "/['\"]/g",
+      ok: true,
+    });
+    expect(extractJson('Config: {"re": /[/]/g, "path": /usr/local/bin, "ok": true}')).toEqual({
+      re: "/[/]/g",
+      path: "/usr/local/bin",
+      ok: true,
+    });
+
+    // Adversarial unclosed regex character classes on one line must stay linear.
+    const evilRegex = `{${":/[".repeat(20_000)}`;
+    const start = performance.now();
+    extractJsonCandidates(evilRegex, { tryCodeFence: false });
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
+  it("handles Python # comments in bare JSON, truncation checks, and before literal closing tags", () => {
+    expect(extractJson('Result:\n{\n  # note: close } later\n  "ok": True\n}')).toEqual({
+      ok: true,
+    });
+    expect(extractJson('Result:\n{\n  # say "hi\n  "ok": True\n}')).toEqual({ ok: true });
+    expect(extractJson('<result>\n# comment\n{"msg": "</result>"}\n</result>')).toEqual({
+      msg: "</result>",
+    });
+    expect(() => extractJson('{\n  # generated\n  "score": 8, "reason": "cut')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    // Unquoted hex colors and C# remain untouched.
+    expect(extractJson("{color: #ff0000, lang: C# 12}")).toEqual({
+      color: "#ff0000",
+      lang: "C# 12",
+    });
+  });
+
+  it("isolates abandoned unclosed constructs inside closed thinking blocks from the final answer", () => {
+    // Unclosed code fence inside `<think>` must not swallow or merge with a later fence or bare JSON.
+    expect(
+      extractJson('<think>\nDraft:\n```json\n{"a": 1\n</think>\nFinal:\n```json\n{"b": 2}\n```'),
+    ).toEqual({ b: 2 });
+    expect(extractJson('<think>\nDraft:\n```json\n{"a": 1\n</think>\nFinal: {"b": 2}')).toEqual({
+      b: 2,
+    });
+    expect(
+      extractJson('<think>\n```python\nx = 1\n</think>\n```json\n{"b": 2}\n```', {
+        tryBareJson: false,
+      }),
+    ).toEqual({ b: 2 });
+
+    // Unclosed strings, triple quotes, block comments, and tags inside `<think>` must not leak out.
+    expect(extractJson('<think>\nDraft: {"a": "unclosed\n</think>\nFinal: {"b": 2}')).toEqual({
+      b: 2,
+    });
+    expect(extractJson('<think>\nDraft: {"a": """unclosed\n</think>\nFinal: {"b": 2}')).toEqual({
+      b: 2,
+    });
+    expect(extractJson('<think>\nDraft: {/* comment\n</think>\nFinal: {"b": 2}')).toEqual({ b: 2 });
+    expect(extractJson('<think>Consider <result>{"wrong": 0}</think>\nFinal: {"real": 1}')).toEqual(
+      { real: 1 },
+    );
+
+    // Literal thinking tags inside single- or double-quoted JSON strings are never stripped.
+    expect(extractJson("{'tag': '<think>not thinking</think>', 'ok': True}")).toEqual({
+      tag: "<think>not thinking</think>",
+      ok: true,
+    });
+  });
+
+  it("demotes Markdown links and images containing colons or quotes behind real JSON", () => {
+    expect(
+      extractJson('See [Note: important](https://example.com) for details: {"ok": true}'),
+    ).toEqual({ ok: true });
+    expect(extractJson('![Diagram: "v1"](https://example.com/a.png)\n{"ok": true}')).toEqual({
+      ok: true,
+    });
+    expect(
+      extractJson('<result>See [RFC: JSON](https://example.com)\n{"ok": true}</result>'),
+    ).toEqual({ ok: true });
+    // Still available as a fallback when no other JSON exists.
+    expect(extractJson('["a", "b"](note)')).toEqual(["a", "b"]);
+  });
+
+  it("supports mid-line spaced JSON fences and truncated non-ASCII unquoted keys", () => {
+    expect(
+      extractJson('Here is the JSON: ``` json\n{"a": 1}\n```', { tryBareJson: false }),
+    ).toEqual({ a: 1 });
+    expect(() => extractJson('{名前: "太')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+  });
+
+  it("throws TypeError immediately when extractJsonWith receives an invalid validator", () => {
+    expect(() => extractJsonWith('{"ok": true}', {} as unknown as (v: unknown) => unknown)).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      extractJsonWith("no json at all", null as unknown as (v: unknown) => unknown),
+    ).toThrow(TypeError);
+  });
+
+  it("does not let an earlier unclosed tag mention outrank a later closed tag of another name", () => {
+    const proseMentionBeforeOutput =
+      'Skip <result> tags (like {"ex": 0}) and use <output>:\n<output>{"score": 8}</output>\nDone.';
+    expect(extractJson(proseMentionBeforeOutput)).toEqual({ score: 8 });
+    expect(extractJson(proseMentionBeforeOutput, { pickLast: false })).toEqual({ score: 8 });
+    expect(
+      extractJsonString('Note: skip <result> tags.\n<output>{"score": 8}</output>\nDone.'),
+    ).toBe('{"score": 8}');
+    // An unclosed tag AFTER a closed tag still wins (stop sequence or truncation).
+    expect(extractJson('<result>{"ex": 0}</result>\n<output>{"real": 1}')).toEqual({ real: 1 });
+    expect(() => extractJson('<result>{"ex": 0}</result>\n<output>{"real": 1, "x": "cut')).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+  });
+
+  it("detects and recovers truncated HTML-entity-encoded bare JSON", () => {
+    const cutHtml = "Output: {&quot;a&quot;: &quot;cut";
+    expect(() => extractJson(cutHtml)).toThrow(
+      expect.objectContaining({ stage: "extract", truncated: true }),
+    );
+    expect(extractJson(cutHtml, { allowTruncated: true })).toEqual({ a: "cut" });
+  });
+
+  it("detects truncation when an unclosed tag or fence has an earlier example before a cut-off answer", () => {
+    for (const input of [
+      '<result>\nEx: {"a": 0}\nAns: {"a": 1, "x": "cut',
+      '```json\nEx: {"a": 0}\nAns: {"a": 1, "x": "cut',
+      '<result>\nEx:\n```json\n{"a": 0}\n```\nAns:\n```json\n{"a": 1, "x": "cut',
+      '<result>\n```python\nx = 1\n```\nAns: {"a": 1, "x": "cut',
+    ]) {
+      expect(() => extractJson(input)).toThrow(
+        expect.objectContaining({ stage: "extract", truncated: true }),
+      );
+      expect(extractJson(input, { allowTruncated: true })).toEqual({ a: 1, x: "cut" });
+    }
   });
 });

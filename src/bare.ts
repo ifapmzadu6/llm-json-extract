@@ -34,9 +34,10 @@ const LITERAL_WORDS: ReadonlySet<string> = new Set([
 ]);
 const JSON_NUMBER_TOKEN = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const COMMENT_GLUE = /[\p{L}_:]/u;
-const OBJECT_KEY_START = /^(?:["'\u201c\u2018}]|[A-Za-z_$][\w$-]*\s*:)/;
+const OBJECT_KEY_START =
+  /^(?:["'\u201c\u2018}]|(?:&(?:quot|apos);|&#(?:34|39|[xX](?:22|27));)|(?:[rRbBuUfF]|[rR][bBfF]|[bBfF][rR])["']|[\p{L}_$][\p{L}\p{N}_$-]*\s*:)/u;
 const ARRAY_VALUE_START =
-  /^(?:["'\u201c\u2018\]]|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d*)?\s*(?:[,\]]|$)|(?:true|false|null|True|False|None|undefined)\b|(?:t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?|T(?:r(?:ue?)?)?|F(?:a(?:l(?:se?)?)?)?|N(?:o(?:ne?)?)?)$)/;
+  /^(?:["'\u201c\u2018\]]|(?:&(?:quot|apos);|&#(?:34|39|[xX](?:22|27));)|(?:[rRbBuUfF]|[rR][bBfF]|[bBfF][rR])["']|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d*)?\s*(?:[,\]]|$)|(?:true|false|null|True|False|None|undefined)\b|(?:t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?|T(?:r(?:ue?)?)?|F(?:a(?:l(?:se?)?)?)?|N(?:o(?:ne?)?)?)$)/;
 
 export function skipWhitespace(text: string, start: number): number {
   let i = start;
@@ -49,6 +50,87 @@ export function skipWhitespace(text: string, start: number): number {
     }
   }
   return i;
+}
+
+function isHashCommentAfter(ch: string | undefined): boolean {
+  return ch === undefined || ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function isHashCommentBefore(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "{" ||
+    ch === "[" ||
+    ch === "," ||
+    ch === "("
+  );
+}
+
+export function skipWhitespaceAndComments(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    i = skipWhitespace(text, i);
+    if (text[i] === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      if (nl === -1) return text.length;
+      i = nl + 1;
+      continue;
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close === -1) return text.length;
+      i = close + 2;
+      continue;
+    }
+    if (text[i] === "#" && isHashCommentAfter(text[i + 1])) {
+      const nl = text.indexOf("\n", i + 1);
+      if (nl === -1) return text.length;
+      i = nl + 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * Skip leading whitespace, `//` or `/* *\/` comments, and an optional opening
+ * Markdown fence line (` ```json ` / ` ~~~json `) before a JSON value.
+ */
+export function skipLeadingJsonPreamble(text: string, start: number): number {
+  let i = skipWhitespaceAndComments(text, start);
+  if (text.startsWith("```", i) || text.startsWith("~~~", i)) {
+    const newline = text.indexOf("\n", i);
+    if (newline === -1) return text.length;
+    i = skipWhitespaceAndComments(text, newline + 1);
+  }
+  return i;
+}
+
+/**
+ * Whether an unclosed body holds JSON that stops mid-value (ignoring leading
+ * whitespace, comments, or leading prose before a single cut-off container).
+ */
+export function isCutOffJsonBody(body: string): boolean {
+  const start = skipLeadingJsonPreamble(body, 0);
+  const first = body[start];
+  if (first === "{" || first === "[") {
+    return looksLikeJsonStart(body, start) && findBalancedEnd(body, start) === null;
+  }
+  if (first === '"') return findJsonStringEnd(body, start) === null;
+  if (
+    !body.includes("```") &&
+    !body.includes("~~~") &&
+    (body.includes("{") || body.includes("["))
+  ) {
+    const bare = findAllBareJson(body);
+    return bare.some((b) => b.tail && !isBracketedProse(b.text));
+  }
+  return false;
 }
 
 export function findJsonStringEnd(text: string, start: number): number | null {
@@ -77,6 +159,25 @@ function isDataIndicatorChar(ch: string): boolean {
 
 function isSingleQuoteOpener(ch: string): boolean {
   return ch === "'" || ch === "`" || ch === "\u00b4" || ch === "\u2018" || ch === "\u2019";
+}
+
+function pythonStringPrefixLength(text: string, index: number, quote: "'" | '"' | "any"): number {
+  const first = text[index];
+  if (first === undefined) return 0;
+  const c1 = first.toLowerCase();
+  const second = text[index + 1];
+  const matchesQuote = (ch: string | undefined): boolean =>
+    quote === "any" ? ch === '"' || ch === "'" : ch === quote;
+  if ((c1 === "r" || c1 === "b" || c1 === "u" || c1 === "f") && matchesQuote(second)) {
+    return 1;
+  }
+  if (second !== undefined && matchesQuote(text[index + 2])) {
+    const pair = c1 + second.toLowerCase();
+    if (pair === "rb" || pair === "br" || pair === "rf" || pair === "fr") {
+      return 2;
+    }
+  }
+  return 0;
 }
 
 function isArraySeparator(ch: string): boolean {
@@ -125,6 +226,13 @@ export function isBracketedProse(candidate: string): boolean {
     if (isDataIndicatorChar(first) || (atItemStart && isSingleQuoteOpener(first))) {
       return false;
     }
+    if (atItemStart) {
+      const prefixLen = pythonStringPrefixLength(candidate, i, "'");
+      if (prefixLen > 0) {
+        const closeQuote = candidate.indexOf("'", i + prefixLen + 1);
+        if (closeQuote !== -1 && closeQuote < end) return false;
+      }
+    }
 
     const start = i;
     while (i < end) {
@@ -158,6 +266,32 @@ export function isBracketedProse(candidate: string): boolean {
   return !hasData;
 }
 
+/**
+ * Whether a closed `[...]` candidate at `[start, end)` is the label of a
+ * Markdown link `[text](url)` or image `![alt](url)`. Such spans can contain
+ * colons or quotes (e.g. `[Note: important](https://...)` or `[say "hi"](...)`)
+ * and would otherwise outrank real JSON that follows them.
+ */
+export function isMarkdownLink(text: string, start: number, end: number): boolean {
+  if (text[start] !== "[" || text[end - 1] !== "]" || text[end] !== "(") return false;
+  const limit = Math.min(text.length, end + 2048);
+  let depth = 1;
+  for (let i = end + 1; i < limit; i++) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return false;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return true;
+    }
+  }
+  return false;
+}
+
 /** The complete container a body starts with, if trailing text follows it. */
 export function leadingContainer(body: string): string | null {
   const trimmed = body.trim();
@@ -176,6 +310,9 @@ interface ScanState {
   // Omitted from resets so the whole scan remembers whether recovery is needed.
   usedAlternateQuotes?: boolean;
   recoveryRequested?: boolean;
+  // Monotonic per-line failure bounds to keep regex scanning strictly O(n).
+  noRegexSlashUntil?: number;
+  noRegexClassCloseUntil?: number;
 }
 
 function resetScanState(): ScanState {
@@ -186,6 +323,74 @@ function resetScanState(): ScanState {
     lineComment: false,
     blockComment: false,
   };
+}
+
+function isRegexValuePreceder(text: string, slashIndex: number): boolean {
+  for (let i = slashIndex - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === undefined) return false;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") continue;
+    return ch === ":" || ch === "[" || ch === "," || ch === "(";
+  }
+  return false;
+}
+
+/**
+ * Scan a JS regex literal `/pattern/flags` starting at `slashIndex`, returning
+ * the index of its last character, or `-1` if it is not a regex literal (for
+ * example an unquoted Unix path like `/usr/local/bin`). Uses per-line bounds on
+ * `state` so adversarial inputs such as `:/[`.repeat(20_000) stay strictly O(n).
+ */
+function scanRegexLiteralEnd(text: string, slashIndex: number, state: ScanState): number {
+  if (!isRegexValuePreceder(text, slashIndex)) return -1;
+  if (state.noRegexSlashUntil !== undefined && slashIndex < state.noRegexSlashUntil) return -1;
+  let cursor = slashIndex + 1;
+  let escaped = false;
+  let inCharClass = false;
+  let closed = false;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === "\n" || ch === "\r") {
+      if (inCharClass) state.noRegexClassCloseUntil = cursor;
+      else state.noRegexSlashUntil = cursor;
+      return -1;
+    }
+    cursor++;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "[") {
+      if (state.noRegexClassCloseUntil !== undefined && cursor <= state.noRegexClassCloseUntil) {
+        return -1;
+      }
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "]") {
+      inCharClass = false;
+      continue;
+    }
+    if (ch === "/" && !inCharClass) {
+      closed = true;
+      break;
+    }
+  }
+  if (!closed) {
+    if (inCharClass) state.noRegexClassCloseUntil = text.length;
+    else state.noRegexSlashUntil = text.length;
+    return -1;
+  }
+  while (cursor < text.length && "dgimsuvy".includes(text[cursor]!)) cursor++;
+  const next = text[cursor];
+  if (next !== undefined && !/\s/.test(next) && !",}])".includes(next)) {
+    return -1;
+  }
+  return cursor - 1;
 }
 
 /**
@@ -309,15 +514,26 @@ function stepScan(
     else state.blockComment = true;
     return { consumed: true, skip: 1 };
   }
+  // Python-style `# comment` inside a container (requires whitespace after `#`
+  // and whitespace/structural char before `#`, so `#ff0000` and `C# 12` stay intact).
+  if (ch === "#" && isHashCommentAfter(nextCh) && isHashCommentBefore(text[index - 1])) {
+    state.lineComment = true;
+    return { consumed: true, skip: 0 };
+  }
+  // Skip JS regex literals (e.g. `{"re": /}/g, "q": /['"]/g}`) so brackets or
+  // quotes inside the pattern cannot corrupt container balancing.
+  if (ch === "/" && nextCh !== "/" && nextCh !== "*") {
+    const regexEnd = scanRegexLiteralEnd(text, index, state);
+    if (regexEnd !== -1) {
+      return { consumed: true, skip: regexEnd - index };
+    }
+  }
   return { consumed: false, skip: 0 };
 }
 
-export function findAllBareJson(
-  text: string,
-  thinkingSpans: readonly JsonSpan[] = [],
-): BareCandidate[] {
+export function findAllBareJson(text: string): BareCandidate[] {
   const { spans, openStarts } = findClosedBareJson(text, scanBareJson(text, true));
-  const tail = truncatedTail(text, openStarts, spans, thinkingSpans);
+  const tail = truncatedTail(text, openStarts, spans);
   return withTruncatedTail(spans, tail).map((span) => ({
     text: text.slice(span.start, span.end + 1),
     start: span.start,
@@ -332,31 +548,36 @@ export function findAllBareJson(
  * token limit. Uses the outermost open bracket that looks like the start of
  * JSON data, so a stray `{` or `[` in earlier prose does not swallow the answer.
  */
+function isOnlyWhitespaceOrOpenBrackets(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const ch = text[i]!;
+    if (ch !== "[" && ch !== "{" && !/\s/.test(ch)) return false;
+  }
+  return true;
+}
+
 function truncatedTail(
   text: string,
   openStarts: readonly number[],
   closed: readonly JsonSpan[],
-  thinkingSpans: readonly JsonSpan[],
 ): JsonSpan | null {
+  let childIdx = 0;
+  let cachedCommaChildIdx = -1;
+  let cachedChildFollowedByComma = false;
   for (const start of openStarts) {
-    // An unclosed opener inside a closed `<thinking>...</thinking>` block was
-    // abandoned during reasoning, not cut off by a token limit at EOF.
-    if (isInsideSpan(start, start + 1, thinkingSpans)) continue;
     if (!looksLikeJsonStart(text, start)) continue;
     // `see [\n{...}\nThanks` is prose around one complete container, not a
     // truncated array: only whitespace or other open brackets precede the
     // first child, and no `,` follows it to continue the container. (A cut
     // right after the first child, `[{...}`, is ambiguous and reads as prose.)
-    const child = closed.find((span) => span.start > start);
-    if (
-      child !== undefined &&
-      /^[\s[{]*$/.test(text.slice(start + 1, child.start)) &&
-      !text
-        .slice(child.end + 1)
-        .trimStart()
-        .startsWith(",")
-    ) {
-      continue;
+    while (childIdx < closed.length && closed[childIdx]!.start <= start) childIdx++;
+    const child = closed[childIdx];
+    if (child !== undefined && isOnlyWhitespaceOrOpenBrackets(text, start + 1, child.start)) {
+      if (cachedCommaChildIdx !== childIdx) {
+        cachedCommaChildIdx = childIdx;
+        cachedChildFollowedByComma = text[skipWhitespace(text, child.end + 1)] === ",";
+      }
+      if (!cachedChildFollowedByComma) continue;
     }
     return { start, end: text.length - 1 };
   }
@@ -372,11 +593,12 @@ export function looksLikeJsonStart(text: string, start: number): boolean {
   let index = start;
   for (let depth = 0; depth < 64; depth++) {
     const opener = text[index];
-    const next = skipWhitespace(text, index + 1);
+    const next = skipWhitespaceAndComments(text, index + 1);
     const head = text.slice(next, next + 128);
-    if (opener === "{") return OBJECT_KEY_START.test(head) && isSingleLineString(text, next);
+    const quoteIndex = next + pythonStringPrefixLength(text, next, "any");
+    if (opener === "{") return OBJECT_KEY_START.test(head) && isSingleLineString(text, quoteIndex);
     if (text[next] !== "[" && text[next] !== "{") {
-      return ARRAY_VALUE_START.test(head) && isSingleLineString(text, next);
+      return ARRAY_VALUE_START.test(head) && isSingleLineString(text, quoteIndex);
     }
     index = next;
   }
@@ -467,12 +689,6 @@ export function firstSpanEndingAtOrAfter(
     else high = middle;
   }
   return spans[low];
-}
-
-export function isInsideSpan(start: number, end: number, spans: readonly JsonSpan[]): boolean {
-  if (spans.length === 0) return false;
-  const enclosing = firstSpanEndingAtOrAfter(spans, start);
-  return enclosing !== undefined && enclosing.start <= start && end <= enclosing.end;
 }
 
 export function scanBareJson(

@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { type CliArgs, CliUsageError, extractForCli, parseCliArgs } from "../src/cli-core.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  type CliArgs,
+  CliUsageError,
+  extractForCli,
+  HELP,
+  main,
+  parseCliArgs,
+} from "../src/cli-core.js";
 
 function args(overrides: Partial<CliArgs> = {}): CliArgs {
   return {
@@ -142,5 +152,61 @@ describe("extractForCli", () => {
       stderr: null,
     });
     expect(parseCliArgs(["--allow-truncated"]).allowTruncated).toBe(true);
+  });
+});
+
+describe("main", () => {
+  async function runMain(argv: string[]) {
+    let stdout = "";
+    let stderr = "";
+    const prevExitCode = process.exitCode;
+    process.exitCode = undefined;
+    const outSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderr += String(chunk);
+      return true;
+    });
+    try {
+      await main(argv);
+      return { stdout, stderr, exitCode: process.exitCode ?? 0 };
+    } finally {
+      outSpy.mockRestore();
+      errSpy.mockRestore();
+      process.exitCode = prevExitCode;
+    }
+  }
+
+  it("prints help and version cleanly", async () => {
+    const help = await runMain(["--help"]);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toBe(HELP);
+
+    const ver = await runMain(["--version"]);
+    expect(ver.exitCode).toBe(0);
+    expect(ver.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
+  it("reads from files (including '--' prefixed filenames) and reports errors with proper exit codes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llm-json-extract-cli-"));
+    try {
+      const file = join(dir, "-dashed.txt");
+      writeFileSync(file, '<result>{"ok": true}</result>');
+      const ok = await runMain(["--pretty", "--", file]);
+      expect(ok.exitCode).toBe(0);
+      expect(JSON.parse(ok.stdout)).toEqual({ ok: true });
+
+      const missing = await runMain([join(dir, "nope.txt")]);
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toContain("cannot read");
+
+      const usage = await runMain(["--unknown-flag"]);
+      expect(usage.exitCode).toBe(2);
+      expect(usage.stderr).toContain("unknown option");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
