@@ -274,4 +274,211 @@ describe("jsonrepair-compatible quote handling", () => {
       b: "x\vy",
     });
   });
+
+  it("repairs Python raw, byte, unicode, and format string prefixes", () => {
+    expect(
+      JSON.parse(repairJson(String.raw`{path: r"C:\Users\foo", regex: r"\d+\s+", data: b"abc"}`)),
+    ).toEqual({
+      path: "C:\\Users\\foo",
+      regex: "\\d+\\s+",
+      data: "abc",
+    });
+    expect(
+      JSON.parse(
+        repairJson(String.raw`{triple: rb"""line\n1""", concat: r"C:\a" + r"\b", trail: r"x\\"}`),
+      ),
+    ).toEqual({
+      triple: "line\\n1",
+      concat: "C:\\a\\b",
+      trail: "x\\\\",
+    });
+    expect(
+      JSON.parse(repairJson(String.raw`{u"name": u"Ada", b"ok": True, p: "C:\\a" + r"\b"}`)),
+    ).toEqual({
+      name: "Ada",
+      ok: true,
+      p: "C:\\a\\b",
+    });
+    expect(JSON.parse(repairJson("``` json\n{a: 1,}\n```"))).toEqual({ a: 1 });
+    expect(JSON.parse(repairJson('```json title="out.json"\n{a: 2,}\n```'))).toEqual({ a: 2 });
+
+    // Long raw-string concatenation chains must stay iterative and linear (no recursion/O(n^2)).
+    const chain = `${'r"a"+'.repeat(10_000)}r"a"`;
+    const start = performance.now();
+    expect(JSON.parse(repairJson(`{s: ${chain}}`))).toEqual({ s: "a".repeat(10_001) });
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  it("joins single-line comma-separated root containers without wrapping trailing prose", () => {
+    expect(JSON.parse(repairJson('{"a": 1}, {"a": 2}, {"a": 3},'))).toEqual([
+      { a: 1 },
+      { a: 2 },
+      { a: 3 },
+    ]);
+    expect(() => repairJson('{"a": 1}, hope this helps!')).toThrow(SyntaxError);
+  });
+
+  it("handles + and leading-dot numbers after omitted colons/commas and zero-padded ES6 escapes", () => {
+    expect(JSON.parse(repairJson('{"a" +1, "b" .5, "c" +.25}'))).toEqual({
+      a: 1,
+      b: 0.5,
+      c: 0.25,
+    });
+    expect(JSON.parse(repairJson('["hello" .5, "world" +2]'))).toEqual(["hello", 0.5, "world", 2]);
+    expect(JSON.parse(repairJson('{"letter": "\\u{0000041}", "emoji": "\\u{001F600}"}'))).toEqual({
+      letter: "A",
+      emoji: "😀",
+    });
+  });
+
+  it("handles dotted constructor/function calls, Python tuples, and # comments safely", () => {
+    expect(
+      JSON.parse(
+        repairJson(
+          '{"id": bson.ObjectId("507f1f77bcf86cd799439011"), "id2": new bson.ObjectId("abc"), "wrapped": Object.freeze({"ok": true})}',
+        ),
+      ),
+    ).toEqual({
+      id: "507f1f77bcf86cd799439011",
+      id2: "abc",
+      wrapped: { ok: true },
+    });
+    expect(
+      JSON.parse(
+        repairJson(
+          '{"coords": (10, 20), "single": (42,), "empty": (), "nested": ((1, 2), (3, 4)), "grouped": (42), "note": (optional) value, "tag": (optional)}',
+        ),
+      ),
+    ).toEqual({
+      coords: [10, 20],
+      single: [42],
+      empty: [],
+      nested: [
+        [1, 2],
+        [3, 4],
+      ],
+      grouped: 42,
+      note: "(optional) value",
+      tag: "(optional)",
+    });
+    expect(JSON.parse(repairJson('({"ok": true})'))).toEqual({ ok: true });
+    expect(() => repairJson("(".repeat(5_000))).toThrow(SyntaxError);
+
+    expect(
+      JSON.parse(
+        repairJson(
+          '# header\n{\n  # user info\n  "name": "Ada" # given name\n  "tags": [\n    # primary\n    "admin", # role\n  ],\n  "colors": [#ff0000, #00ff00],\n  "color": #ff0000,\n  "text": "use "foo" # bar",\n  "ok": True # done\n}\n# footer',
+        ),
+      ),
+    ).toEqual({
+      name: "Ada",
+      tags: ["admin"],
+      colors: ["#ff0000", "#00ff00"],
+      color: "#ff0000",
+      text: 'use "foo" # bar',
+      ok: true,
+    });
+  });
+
+  it("handles zero-argument and multi-argument constructor/function calls", () => {
+    expect(
+      JSON.parse(
+        repairJson(
+          '{"d": new Date(2025, 0, 1), "dt": datetime.datetime(2025, 1, 15, 10, 30), "emptyObj": dict(), "emptyList": set(), "now": new Date()}',
+        ),
+      ),
+    ).toEqual({
+      d: [2025, 0, 1],
+      dt: [2025, 1, 15, 10, 30],
+      emptyObj: {},
+      emptyList: [],
+      now: null,
+    });
+  });
+
+  it("handles non-ASCII unquoted keys, omitted commas, and prose parentheses cleanly", () => {
+    expect(JSON.parse(repairJson('{"a": "hi" 名前: "太郎"}'))).toEqual({
+      a: "hi",
+      名前: "太郎",
+    });
+    expect(JSON.parse(repairJson('["a" 東京]'))).toEqual(["a", "東京"]);
+    expect(JSON.parse(repairJson('{"text": "彼は "こんにちは" と言った", "ok": true}'))).toEqual({
+      text: '彼は "こんにちは" と言った',
+      ok: true,
+    });
+    expect(JSON.parse(repairJson("{note: 説明(補足), ok: true}"))).toEqual({
+      note: "説明(補足)",
+      ok: true,
+    });
+  });
+
+  it("keeps single quotes inside backtick template literals and drops truncated \\x escapes", () => {
+    expect(
+      JSON.parse(repairJson("{msg: `say \"hi\" and 'bye'`, sql: `WHERE name = 'Ada'`, ok: true}")),
+    ).toEqual({
+      msg: `say "hi" and 'bye'`,
+      sql: "WHERE name = 'Ada'",
+      ok: true,
+    });
+    expect(extractJson("Output: {cmd: `echo 'hello'`, users: `users' list`, ok: true}")).toEqual({
+      cmd: "echo 'hello'",
+      users: "users' list",
+      ok: true,
+    });
+    expect(JSON.parse(repairJson('{"s": "hi\\x4'))).toEqual({ s: "hi" });
+    expect(JSON.parse(repairJson('{"s": "hi\\x41"}'))).toEqual({ s: "hiA" });
+  });
+
+  it("preserves unquoted values starting with digits/keywords followed by :, /, +, or parens", () => {
+    expect(
+      JSON.parse(
+        repairJson(
+          "{time: 12:30:00, ratio: 16:9, date: 2025/01/15, frac: 1/2, age: 18+, item: 10(a), mode: true/false, alt: None/N/A}",
+        ),
+      ),
+    ).toEqual({
+      time: "12:30:00",
+      ratio: "16:9",
+      date: "2025/01/15",
+      frac: "1/2",
+      age: "18+",
+      item: "10(a)",
+      mode: "true/false",
+      alt: "None/N/A",
+    });
+    // Adjacent comments and parenthesized numbers still parse as numbers/booleans.
+    expect(JSON.parse(repairJson("{a: 1/*c*/, b: true//c\n, c: (1, 2)}"))).toEqual({
+      a: 1,
+      b: true,
+      c: [1, 2],
+    });
+    // Unquoted values stop before inline `# comment` without touching `#123` or `C# 12`.
+    expect(
+      JSON.parse(
+        repairJson("{env: prod # production\n, issue: see #123, lang: C# 12, color: #ff0000}"),
+      ),
+    ).toEqual({
+      env: "prod",
+      issue: "see #123",
+      lang: "C# 12",
+      color: "#ff0000",
+    });
+  });
+
+  it("unwraps parenthesized calls/raw strings/regexes while preserving call-like prose phrases", () => {
+    expect(
+      JSON.parse(
+        repairJson(
+          String.raw`{"id": (ObjectId("abc")), "p": (r"C:\foo"), "re": (/foo/g), "note": item(1) and more, "ref": sec(2) details, "avail": new item(1) available}`,
+        ),
+      ),
+    ).toEqual({
+      id: "abc",
+      p: "C:\\foo",
+      re: "/foo/g",
+      note: "item(1) and more",
+      ref: "sec(2) details",
+      avail: "new item(1) available",
+    });
+  });
 });

@@ -153,9 +153,10 @@ Real model output is messy in predictable ways. All of these extract cleanly wit
 | Wrapped the answer in `<result>…</result>` with prose around it | Tag body is extracted — the happy path |
 | Used `<json>` or `<output>` instead | Also matched by default; tag list is configurable |
 | Echoed your prompt's `<result>` example *and* gave a real answer | `pickLast` picks the final block; the echo is still tried as a fallback |
-| Ignored the tags and used a ` ```json ` code fence | Fence fallback catches it |
+| Ignored the tags and used a ` ```json ` (or `~~~json`, `jsonc`, `json5`) code fence | Fence fallback catches it, including fences with info-string metadata |
+| Drafted example JSON inside `<think>` / `<thinking>` / `<reasoning>` before answering | Answers outside reasoning blocks win; thinking blocks stay as fallback |
 | Ignored the fence too and dumped bare JSON mid-paragraph | Balanced `{…}` / `[…]` scanner catches it |
-| Emitted trailing commas, comments, single quotes, unquoted keys | Built-in repair fixes it before `JSON.parse` |
+| Emitted trailing commas, `//`/`/*`/`#` comments, single/triple quotes, Python `r"..."`/tuples, unquoted keys, regexes | Built-in repair fixes it before `JSON.parse` |
 | Put triple backticks *inside* a JSON string value | Fence parsing is CommonMark-aware; the fence doesn't end early |
 | Added "Hope this helps!" on its own line *inside* the tag or fence | The leading object/array is used; the prose is not merged into it |
 | Cited sources as `[1]` or wrote `[Thinking]` before bare JSON | Bracketed prose is tried only after real-looking data |

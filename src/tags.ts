@@ -3,11 +3,13 @@ import {
   findBalancedEnd,
   findJsonStringEnd,
   isBracketedProse,
+  isCutOffJsonBody,
   type JsonSpan,
-  looksLikeJsonStart,
   outermostSpans,
-  skipWhitespace,
+  skipLeadingJsonPreamble,
 } from "./bare.js";
+import { findAllCodeFences } from "./fences.js";
+import { isWordCharacter } from "./quotes.js";
 
 const THINKING_TAGS: readonly string[] = [
   "think",
@@ -19,6 +21,8 @@ const THINKING_TAGS: readonly string[] = [
 
 export interface TagMatch {
   body: string;
+  /** Whether a real closing `</tag>` was matched (vs running to EOF). */
+  closed: boolean;
   /** No closing tag, and the JSON in the body stops mid-value. */
   truncated: boolean;
   start: number; // index of opening `<`
@@ -66,7 +70,13 @@ export function findAllTagMatches(text: string, tags: readonly string[]): TagMat
           last = next;
         }
         const body = text.slice(last.index + last[0].length);
-        out.push({ body, truncated: isCutOffBody(body), start: last.index, end: text.length });
+        out.push({
+          body,
+          closed: false,
+          truncated: isCutOffBody(body),
+          start: last.index,
+          end: text.length,
+        });
         break;
       }
       if (close.contentEnd < close.start) {
@@ -89,6 +99,7 @@ export function findAllTagMatches(text: string, tags: readonly string[]): TagMat
           if (innerClose !== null) {
             out.push({
               body: text.slice(innerBodyStart, innerClose.start),
+              closed: true,
               truncated: false,
               start: innerStart,
               end: innerClose.end,
@@ -101,6 +112,7 @@ export function findAllTagMatches(text: string, tags: readonly string[]): TagMat
       }
       out.push({
         body: text.slice(bodyStart, close.start),
+        closed: true,
         truncated: false,
         start,
         end: close.end,
@@ -112,11 +124,34 @@ export function findAllTagMatches(text: string, tags: readonly string[]): TagMat
   return out;
 }
 
+function isQuotedTagMention(text: string, start: number, end: number): boolean {
+  const prev = text[start - 1];
+  const next = text[end];
+  return (
+    (prev === '"' && next === '"') ||
+    (prev === "'" && next === "'") ||
+    (prev === "`" && next === "`")
+  );
+}
+
+function isAtLineStart(text: string, index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return true;
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
 /**
  * Find closed reasoning/thinking tag spans (`<think>`, `<thinking>`,
  * `<reasoning>`, `<thought>`, `<scratchpad>`), excluding any tag the caller
  * explicitly asked to extract from. Uses a stack so nested blocks stay grouped
- * while unclosed prose mentions (`I will <think> about it.`) are ignored.
+ * while unclosed prose mentions (`I will <think> about it.`), literal tag text
+ * inside quoted strings (`{"tag": "<think>...</think>"}`), and quoted tag
+ * mentions (`"<thinking>"` / `"</thinking>"`) are ignored. Also recognizes a
+ * lone closing tag (e.g. `...\n</think>\n{...}`) emitted when a chat template
+ * prefilled the opening `<think>` tag in the prompt.
  */
 export function findThinkingSpans(text: string, excludedTags: readonly string[]): JsonSpan[] {
   if (!text.includes("<")) return [];
@@ -125,13 +160,119 @@ export function findThinkingSpans(text: string, excludedTags: readonly string[])
   for (const tag of THINKING_TAGS) {
     if (excluded.has(tag)) continue;
     const tagRe = new RegExp(`<(?:(${tag})(?:\\s[^<>]*)?|/(${tag})\\s*)>`, "gi");
-    const stack: number[] = [];
+    const tokens: {
+      start: number;
+      end: number;
+      isOpen: boolean;
+      quoted: boolean;
+      inQuotes: boolean;
+      atLineStart: boolean;
+    }[] = [];
+    let lastCloseStart = -1;
+    // Monotonic single-line quote tracker so checking whether a tag sits
+    // inside a JSON/Python string literal stays strictly O(n).
+    let quoteCursor = 0;
+    let activeQuote: '"' | "'" | null = null;
+    let quoteEscaped = false;
+    const isInsideQuotesAt = (target: number): boolean => {
+      for (; quoteCursor < target; quoteCursor++) {
+        const ch = text[quoteCursor];
+        if (ch === "\n" || ch === "\r") {
+          activeQuote = null;
+          quoteEscaped = false;
+          continue;
+        }
+        if (quoteEscaped) {
+          quoteEscaped = false;
+          continue;
+        }
+        if (activeQuote !== null) {
+          if (ch === "\\") {
+            quoteEscaped = true;
+            continue;
+          }
+          if (ch === activeQuote) {
+            if (
+              activeQuote === "'" &&
+              isWordCharacter(text[quoteCursor - 1]) &&
+              isWordCharacter(text[quoteCursor + 1])
+            ) {
+              continue;
+            }
+            activeQuote = null;
+          }
+          continue;
+        }
+        if (ch === '"') activeQuote = '"';
+        else if (ch === "'" && !isWordCharacter(text[quoteCursor - 1])) activeQuote = "'";
+      }
+      return activeQuote !== null;
+    };
+
     for (let m = tagRe.exec(text); m !== null; m = tagRe.exec(text)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const inQuotes = isInsideQuotesAt(start);
       if (m[1] !== undefined) {
-        if (!m[0].endsWith("/>")) stack.push(m.index);
-      } else if (stack.length > 0) {
-        const start = stack.pop()!;
-        spans.push({ start, end: m.index + m[0].length });
+        if (!m[0].endsWith("/>") && !inQuotes && !isQuotedTagMention(text, start, end)) {
+          tokens.push({
+            start,
+            end,
+            isOpen: true,
+            quoted: false,
+            inQuotes: false,
+            atLineStart: isAtLineStart(text, start),
+          });
+        }
+      } else {
+        lastCloseStart = start;
+        tokens.push({
+          start,
+          end,
+          isOpen: false,
+          quoted: isQuotedTagMention(text, start, end),
+          inQuotes,
+          atLineStart: isAtLineStart(text, start),
+        });
+      }
+    }
+    let remainingCloses = 0;
+    for (const token of tokens) {
+      if (!token.isOpen && (!token.quoted || token.start === lastCloseStart)) {
+        remainingCloses++;
+      }
+    }
+    const stack: { start: number; atLineStart: boolean }[] = [];
+    let lineStartCount = 0;
+    let sawSpanForTag = false;
+    for (const token of tokens) {
+      if (token.isOpen) {
+        stack.push({ start: token.start, atLineStart: token.atLineStart });
+        if (token.atLineStart) lineStartCount++;
+        continue;
+      }
+      if (token.quoted && token.start < lastCloseStart) continue;
+      remainingCloses--;
+      if (stack.length > 0) {
+        // When more openers are stacked than closing tags remain, discard
+        // stray mid-line prose mentions (`I should <think> harder`) so the
+        // enclosing line-start `<think>` block stays intact.
+        while (
+          stack.length > remainingCloses + 1 &&
+          lineStartCount > 0 &&
+          !stack[stack.length - 1]!.atLineStart
+        ) {
+          stack.pop();
+        }
+        const open = stack.pop()!;
+        if (open.atLineStart) lineStartCount--;
+        spans.push({ start: open.start, end: token.end });
+        sawSpanForTag = true;
+      } else if (!sawSpanForTag && !token.quoted && !token.inQuotes) {
+        // Prompt-prefilled reasoning block (e.g. DeepSeek-R1 / QwQ templates
+        // that inject `<think>\n` before generation so only `</think>` appears).
+        spans.push({ start: 0, end: token.end });
+        sawSpanForTag = true;
       }
     }
   }
@@ -139,61 +280,17 @@ export function findThinkingSpans(text: string, excludedTags: readonly string[])
 }
 
 /**
- * Skip leading whitespace, `//` or `/* *\/` comments, and an optional opening
- * Markdown fence line (` ```json ` / ` ~~~json `) before a JSON value.
- */
-function skipLeadingJsonPreamble(text: string, start: number): number {
-  let i = skipWhitespaceAndComments(text, start);
-  if (text.startsWith("```", i) || text.startsWith("~~~", i)) {
-    const newline = text.indexOf("\n", i);
-    if (newline === -1) return text.length;
-    i = skipWhitespaceAndComments(text, newline + 1);
-  }
-  return i;
-}
-
-function skipWhitespaceAndComments(text: string, start: number): number {
-  let i = start;
-  while (i < text.length) {
-    i = skipWhitespace(text, i);
-    if (text[i] === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      if (nl === -1) return text.length;
-      i = nl + 1;
-      continue;
-    }
-    if (text[i] === "/" && text[i + 1] === "*") {
-      const close = text.indexOf("*/", i + 2);
-      if (close === -1) return text.length;
-      i = close + 2;
-      continue;
-    }
-    break;
-  }
-  return i;
-}
-
-/**
- * Whether an unclosed tag or fence body holds JSON that stops mid-value, as
- * opposed to complete JSON whose closing delimiter was consumed by a stop sequence.
+ * Whether an unclosed tag body holds JSON that stops mid-value, as opposed to
+ * complete JSON whose closing tag was consumed by a stop sequence.
  */
 export function isCutOffBody(body: string): boolean {
-  const start = skipLeadingJsonPreamble(body, 0);
-  const first = body[start];
-  if (first === "{" || first === "[") {
-    return looksLikeJsonStart(body, start) && findBalancedEnd(body, start) === null;
-  }
-  if (first === '"') return findJsonStringEnd(body, start) === null;
-  // Unclosed tag with leading prose before cut-off JSON (e.g.
-  // `<result>\nHere is the JSON:\n{"a": [1, 2`), unless a fence or complete
-  // container is already present in the body.
-  if (
-    !body.includes("```") &&
-    !body.includes("~~~") &&
-    (body.includes("{") || body.includes("["))
-  ) {
-    const bare = findAllBareJson(body);
-    return bare.some((b) => b.tail) && !bare.some((b) => !b.truncated && !isBracketedProse(b.text));
+  if (isCutOffJsonBody(body)) return true;
+  if (body.includes("```") || body.includes("~~~")) {
+    const fences = findAllCodeFences(body);
+    if (fences.some((f) => f.truncated)) return true;
+    if (fences.length === 0 && (body.includes("{") || body.includes("["))) {
+      return findAllBareJson(body).some((b) => b.tail && !isBracketedProse(b.text));
+    }
   }
   return false;
 }

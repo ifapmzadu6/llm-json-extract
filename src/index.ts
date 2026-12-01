@@ -3,11 +3,12 @@ import {
   findAllBareJson,
   findClosedBareJson,
   isBracketedProse,
-  isInsideSpan,
+  isMarkdownLink,
+  type JsonSpan,
   leadingContainer,
   scanBareJson,
 } from "./bare.js";
-import { type FenceMatch, findAllCodeFences } from "./fences.js";
+import { findAllCodeFences } from "./fences.js";
 import { repairJson } from "./repair.js";
 import { findAllTagMatches, findThinkingSpans, type TagMatch } from "./tags.js";
 
@@ -19,7 +20,7 @@ export interface ExtractOptions {
    *
    * @default ["result", "json", "output"]
    */
-  tags?: string[];
+  tags?: readonly string[];
 
   /**
    * When multiple tag matches are found anywhere in the input, this
@@ -114,24 +115,35 @@ export class LlmJsonExtractError extends Error {
  * Order:
  *   1. The preferred tag match (latest or earliest, per `pickLast`).
  *   2. Other tag matches, in document order.
- *   3. Fenced code blocks (```json``` preferred, then bare ``` ```), in document order.
+ *   3. Fenced code blocks (` ```json ` / `jsonc` / `json5` / `~~~json` preferred,
+ *      then bare fences), in document order.
  *   4. Bare balanced `{...}` / `[...]` runs in the text, in document order,
  *      followed by a still-open container that runs to the end of the text
- *      (truncated output). Bracketed prose such as `[1]` or `[Thinking]`
- *      (an array with no quotes, colons, or nested containers) is tried last.
+ *      (truncated output). Bracketed prose such as `[1]`, `[Thinking]`, or
+ *      `[思考中]` (an array with no quotes, colons, or nested containers) is
+ *      tried last.
  *
- * A tag whose closing tag never appears yields its body up to the end of the
- * text (a stop sequence, or output cut off mid-answer). Cut-off candidates
+ * Candidates strictly inside closed reasoning blocks (`<think>`, `<thinking>`,
+ * `<reasoning>`, `<thought>`, `<scratchpad>`) are deferred behind candidates
+ * outside them (unless that tag name is explicitly listed in `options.tags`),
+ * while remaining available as a fallback.
+ *
+ * A tag or fence whose closer never appears yields its body up to the end of
+ * the text (a stop sequence, or output cut off mid-answer). Cut-off candidates
  * are listed here regardless of `allowTruncated`; that option only affects
- * {@link extractJson} and {@link extractJsonWith}. When a tag or fence body starts with a
- * complete container followed by more text, that container alone is added
- * right after the full body.
+ * {@link extractJson} and {@link extractJsonWith}. When a tag or fence body
+ * wraps a container in leading or trailing prose, that container is also
+ * offered right after the full body.
  *
  * Strategies 3 and 4 can be disabled via options. Use this when you want
  * to inspect or try parsing candidates yourself.
  */
 export function extractJsonCandidates(text: string, options: ExtractOptions = {}): string[] {
-  return collectCandidates(text, options).candidates.map((candidate) => candidate.text);
+  const out: string[] = [];
+  for (const candidate of iterCandidates(text, options, false)) {
+    out.push(candidate.text);
+  }
+  return out;
 }
 
 interface Candidate {
@@ -140,181 +152,232 @@ interface Candidate {
   truncated: boolean;
 }
 
-function collectCandidates(
+/**
+ * Lazily yield candidate JSON strings in priority order by stage:
+ *   1. Primary tag matches (outside reasoning blocks)
+ *   2. Primary code fences (outside reasoning blocks)
+ *   3. Primary bare JSON runs (outside reasoning blocks; bracketed prose last)
+ *   4. Deferred candidates strictly inside reasoning blocks (tags → fences → bare)
+ *
+ * Yielding stage-by-stage lets `extractJson`, `extractJsonWith`, and
+ * `extractJsonString` return as soon as the preferred tag or fence succeeds,
+ * skipping later scans across large documents. When `abortOnCutOff` is true,
+ * a cut-off primary answer throws immediately instead of letting an earlier
+ * candidate (such as an echoed example) stand in for it.
+ */
+function* iterCandidates(
   text: string,
   options: ExtractOptions,
-): { candidates: Candidate[]; cutOff: Candidate | null } {
+  abortOnCutOff: boolean,
+): Generator<Candidate> {
   const tags = options.tags ?? DEFAULT_TAGS;
   const pickLast = options.pickLast ?? true;
   const tryCodeFence = options.tryCodeFence ?? true;
   const tryBareJson = options.tryBareJson ?? true;
 
-  const primary: Candidate[] = [];
-  const deferred: Candidate[] = [];
-  const primarySeen = new Set<string>();
-  const deferredSeen = new Set<string>();
-  const makePush =
-    (target: Candidate[], seen: Set<string>) =>
-    (s: string | null | undefined, truncated = false): Candidate | null => {
-      if (s === null || s === undefined) return null;
-      const trimmed = s.trim();
-      if (trimmed.length === 0 || seen.has(trimmed)) return null;
-      seen.add(trimmed);
-      const candidate = { text: trimmed, truncated };
-      target.push(candidate);
-      return candidate;
-    };
-  const pushPrimary = makePush(primary, primarySeen);
-  const pushDeferred = makePush(deferred, deferredSeen);
+  const seen = new Set<string>();
+  let primaryCount = 0;
 
-  // Offer the full body first (it may be NDJSON or a primitive), then any
-  // container embedded inside prose in the body:
-  //  - `{...}\nHope this helps!` → leading container (fast path)
-  //  - `Here is the JSON:\n{...}` → inner fences / bare containers
-  //  - `Here is the JSON:\n{"a": [1, 2` (cut off) → truncated tail container
-  const pushBody = (
-    push: (s: string | null | undefined, truncated?: boolean) => Candidate | null,
-    body: string,
+  function* emit(
+    s: string | null | undefined,
     truncated = false,
-  ): Candidate | null => {
-    const candidate = push(body, truncated);
+    isPrimary = true,
+  ): Generator<Candidate> {
+    if (s === null || s === undefined) return;
+    const trimmed = s.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    if (isPrimary) primaryCount++;
+    yield { text: trimmed, truncated };
+  }
+
+  // Offer the full body first (it may be NDJSON or a primitive), and only scan
+  // for embedded containers if the caller asks for another candidate:
+  //  - `{...}\nHope this helps!` → leading container
+  //  - `Here is the JSON:\n{...}` → inner fences / bare containers
+  //  - `Here is the JSON:\n{"a": [1, 2` (cut off) → truncated fence / tail
+  function* emitBody(body: string, truncated = false, isPrimary = true): Generator<Candidate> {
+    yield* emit(body, truncated, isPrimary);
     const trimmed = body.trim();
     if (trimmed[0] === "{" || trimmed[0] === "[") {
-      push(leadingContainer(trimmed));
+      yield* emit(leadingContainer(trimmed), false, isPrimary);
     } else if (truncated) {
+      if (trimmed.includes("```") || trimmed.includes("~~~")) {
+        for (const f of findAllCodeFences(trimmed)) {
+          if (f.truncated) yield* emit(f.body, true, isPrimary);
+        }
+      }
       if (trimmed.includes("{") || trimmed.includes("[")) {
         const tail = findAllBareJson(trimmed).find((b) => b.tail);
-        if (tail !== undefined) push(tail.text, true);
+        if (tail !== undefined) yield* emit(tail.text, true, isPrimary);
       }
     } else {
       if (trimmed.includes("```") || trimmed.includes("~~~")) {
         for (const f of findAllCodeFences(trimmed)) {
-          if (!f.truncated) push(f.body);
+          if (!f.truncated) yield* emit(f.body, false, isPrimary);
         }
       }
       if (trimmed.includes("{") || trimmed.includes("[")) {
         for (const span of findClosedBareJson(trimmed, scanBareJson(trimmed, true)).spans) {
           const inner = trimmed.slice(span.start, span.end + 1);
-          if (!isBracketedProse(inner)) push(inner);
+          if (!isBracketedProse(inner) && !isMarkdownLink(trimmed, span.start, span.end + 1)) {
+            yield* emit(inner, false, isPrimary);
+          }
         }
       }
     }
-    return candidate;
-  };
+  }
+
+  function* emitTagGroup(
+    group: TagMatch[],
+    isPrimary: boolean,
+    checkCutOff: boolean,
+  ): Generator<Candidate> {
+    if (group.length === 0) return;
+    // An unclosed tag that starts before a later closed tag of another name
+    // (e.g. `Skip <result> tags.\n<output>{"ok": true}</output>`) is a prose
+    // mention or abandoned draft, not a stop-sequence/truncated final answer.
+    // Demote it behind active matches so its synthetic `end = text.length`
+    // cannot outrank the real closed tag, while keeping it as a fallback.
+    let maxClosedStart = -1;
+    for (const m of group) {
+      if (m.closed && m.start > maxClosedStart) maxClosedStart = m.start;
+    }
+    const active: TagMatch[] = [];
+    const supersededUnclosed: TagMatch[] = [];
+    for (const m of group) {
+      if (!m.closed && m.start < maxClosedStart) supersededUnclosed.push(m);
+      else active.push(m);
+    }
+    const sortedByDocPos = [...active].sort((a, b) => a.start - b.start);
+    const preferred = pickLast
+      ? [...active].sort((a, b) => a.end - b.end).pop()
+      : sortedByDocPos[0];
+    if (preferred !== undefined) {
+      if (checkCutOff && preferred.truncated) {
+        const trimmed = preferred.body.trim();
+        if (trimmed.length > 0) throw truncatedError(text, trimmed);
+      }
+      yield* emitBody(preferred.body, preferred.truncated, isPrimary);
+    }
+    for (const m of sortedByDocPos) yield* emitBody(m.body, m.truncated, isPrimary);
+    for (const m of supersededUnclosed.sort((a, b) => a.start - b.start)) {
+      yield* emitBody(m.body, m.truncated, isPrimary);
+    }
+  }
 
   // Reasoning blocks (`<think>`, `<thinking>`, `<reasoning>`, etc.) frequently
-  // contain draft JSON or prompt examples. Deprioritize candidates strictly
-  // inside them so the final answer outside wins, while keeping them as a
-  // fallback if nothing else exists.
+  // contain draft JSON, prompt examples, or abandoned unclosed fences/quotes/tags.
+  // Strip closed reasoning spans from the primary scan so nothing inside them
+  // can leak into or corrupt the final answer, and scan them lazily only if
+  // nothing outside produces a valid result.
   const thinkingSpans = findThinkingSpans(text, tags);
-  // The answer that was cut off, when it is the one we would have used.
-  let cutOff: Candidate | null = null;
+  const primaryText = thinkingSpans.length === 0 ? text : stripSpans(text, thinkingSpans);
 
-  // Strategy 1: all tag matches, with the preferred one first.
-  const tagMatches = findAllTagMatches(text, tags);
-  const primaryTags: TagMatch[] = [];
-  const thinkingTags: TagMatch[] = [];
-  for (const m of tagMatches) {
-    if (isInsideSpan(m.start, m.end, thinkingSpans)) thinkingTags.push(m);
-    else primaryTags.push(m);
-  }
-  const pushTagGroup = (
-    group: TagMatch[],
-    push: (s: string | null | undefined, truncated?: boolean) => Candidate | null,
-    trackCutOff: boolean,
-  ): void => {
-    if (group.length === 0) return;
-    const sortedByDocPos = [...group].sort((a, b) => a.start - b.start);
-    const preferred = pickLast ? [...group].sort((a, b) => a.end - b.end).pop() : sortedByDocPos[0];
-    if (preferred !== undefined) {
-      const candidate = pushBody(push, preferred.body, preferred.truncated);
-      if (trackCutOff && preferred.truncated) cutOff = candidate;
-    }
-    for (const m of sortedByDocPos) pushBody(push, m.body, m.truncated);
-  };
-  pushTagGroup(primaryTags, pushPrimary, true);
-  pushTagGroup(thinkingTags, pushDeferred, false);
+  // Strategy 1: all tag matches outside reasoning blocks, preferred first.
+  const primaryTags = findAllTagMatches(primaryText, tags);
+  yield* emitTagGroup(primaryTags, true, abortOnCutOff);
 
-  // Strategy 2: code fences in document order (labeled json/jsonc/json5 before bare).
+  // Strategy 2: code fences outside reasoning blocks (labeled json/jsonc/json5 before bare).
   if (tryCodeFence) {
-    const fences = findAllCodeFences(text);
-    const primaryFences: FenceMatch[] = [];
-    const thinkingFences: FenceMatch[] = [];
-    for (const f of fences) {
-      if (isInsideSpan(f.start, f.end, thinkingSpans)) thinkingFences.push(f);
-      else primaryFences.push(f);
+    const primaryFences = findAllCodeFences(primaryText);
+    // If primary tags yielded any candidate, tags are the primary strategy and
+    // trailing unclosed fences are chatter; otherwise a cut-off fence is the truncated answer.
+    const hasPrimaryTags = primaryCount > 0;
+    const truncatedFence = !hasPrimaryTags
+      ? primaryFences.find((f) => f.truncated && f.body.trim().length > 0)
+      : undefined;
+    if (abortOnCutOff && truncatedFence !== undefined) {
+      throw truncatedError(text, truncatedFence.body.trim());
     }
-    // If primary tags were found, tags are the primary strategy and trailing
-    // unclosed fences are chatter; otherwise a cut-off fence is the truncated answer.
-    const hasPrimaryTags = primaryTags.length > 0;
-    if (pickLast && !hasPrimaryTags) {
-      const truncatedFence = primaryFences.find((f) => f.truncated);
-      if (truncatedFence !== undefined) {
-        const candidate = pushBody(pushPrimary, truncatedFence.body, true);
-        if (cutOff === null) cutOff = candidate;
-      }
+    if (pickLast && truncatedFence !== undefined) {
+      yield* emitBody(truncatedFence.body, true, true);
     }
     for (const f of primaryFences) {
-      const candidate = pushBody(pushPrimary, f.body, f.truncated);
-      if (f.truncated && !hasPrimaryTags && cutOff === null) cutOff = candidate;
+      yield* emitBody(f.body, f.truncated, true);
     }
-    for (const f of thinkingFences) pushBody(pushDeferred, f.body, f.truncated);
   }
 
-  // Strategy 3: bare balanced JSON runs.
+  // Strategy 3: bare balanced JSON runs outside reasoning blocks.
   // Bracketed prose (`[1]` citations, `[Thinking]`, Markdown links) is valid
   // or repairable JSON too, so it only gets a turn after real-looking data.
   if (tryBareJson) {
     // A cut-off bare container is the answer only when nothing explicit (a
     // tag or fence outside thinking) came first; after one, it is trailing chatter.
-    const explicit = primary.length > 0;
+    const explicit = primaryCount > 0;
+    const bare = findAllBareJson(primaryText);
+    if (abortOnCutOff && !explicit) {
+      const cutOffBare = bare.find(
+        (b) => b.tail && !isBracketedProse(b.text) && b.text.trim().length > 0,
+      );
+      if (cutOffBare !== undefined) throw truncatedError(text, cutOffBare.text.trim());
+    }
     const primaryProse: BareCandidate[] = [];
-    const thinkingProse: BareCandidate[] = [];
-    for (const b of findAllBareJson(text, thinkingSpans)) {
-      const inThinking = isInsideSpan(b.start, b.end, thinkingSpans);
-      if (isBracketedProse(b.text)) {
-        (inThinking ? thinkingProse : primaryProse).push(b);
-        continue;
-      }
-      if (inThinking) {
-        pushDeferred(b.text, b.truncated);
+    for (const b of bare) {
+      if (isBracketedProse(b.text) || isMarkdownLink(primaryText, b.start, b.end)) {
+        primaryProse.push(b);
       } else {
-        const candidate = pushPrimary(b.text, b.truncated);
-        if (b.tail && !explicit && cutOff === null) cutOff = candidate;
+        yield* emit(b.text, b.truncated, true);
       }
     }
-    for (const b of primaryProse) pushPrimary(b.text, b.truncated);
-    for (const b of thinkingProse) pushDeferred(b.text, b.truncated);
+    for (const b of primaryProse) yield* emit(b.text, b.truncated, true);
   }
 
-  const candidates = [...primary];
-  for (const candidate of deferred) {
-    if (!primarySeen.has(candidate.text)) candidates.push(candidate);
+  // Deferred fallbacks from inside reasoning blocks (scanned lazily, only
+  // reached if nothing outside produced a valid result).
+  if (thinkingSpans.length === 0) return;
+  const thinkingSlices = thinkingSpans.map((span) => ({
+    offset: span.start,
+    text: text.slice(span.start, span.end),
+  }));
+
+  const thinkingTags: TagMatch[] = [];
+  for (const slice of thinkingSlices) {
+    for (const m of findAllTagMatches(slice.text, tags)) {
+      thinkingTags.push({
+        body: m.body,
+        closed: m.closed,
+        truncated: m.truncated,
+        start: m.start + slice.offset,
+        end: m.end + slice.offset,
+      });
+    }
   }
-  return { candidates, cutOff };
+  yield* emitTagGroup(thinkingTags, false, false);
+
+  if (tryCodeFence) {
+    for (const slice of thinkingSlices) {
+      for (const f of findAllCodeFences(slice.text)) {
+        yield* emitBody(f.body, f.truncated, false);
+      }
+    }
+  }
+
+  if (tryBareJson) {
+    const thinkingProse: BareCandidate[] = [];
+    for (const slice of thinkingSlices) {
+      for (const b of findAllBareJson(slice.text)) {
+        if (isBracketedProse(b.text) || isMarkdownLink(slice.text, b.start, b.end)) {
+          thinkingProse.push(b);
+        } else {
+          yield* emit(b.text, b.truncated, false);
+        }
+      }
+    }
+    for (const b of thinkingProse) yield* emit(b.text, b.truncated, false);
+  }
 }
 
-/**
- * Candidates `extractJson` and `extractJsonWith` may use. Unless
- * `allowTruncated` is set, a cut-off answer throws rather than letting an
- * earlier candidate (such as an echoed example) or a fragment stand in for it.
- */
-function usableCandidates(text: string, options: ExtractOptions): string[] {
-  const allowTruncated = options.allowTruncated ?? false;
-  const { candidates, cutOff } = collectCandidates(text, options);
-  if (!allowTruncated && cutOff !== null) throw truncatedError(text, cutOff.text);
-  const usable = candidates.filter((candidate) => allowTruncated || !candidate.truncated);
-  if (usable.length === 0) {
-    const truncated = candidates.find((candidate) => candidate.truncated);
-    if (truncated !== undefined) throw truncatedError(text, truncated.text);
-    throw new LlmJsonExtractError({
-      message: "No JSON-like content found in input",
-      stage: "extract",
-      raw: text,
-      extracted: null,
-    });
+function stripSpans(text: string, spans: readonly JsonSpan[]): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) parts.push(text.slice(cursor, span.start));
+    parts.push("\n");
+    cursor = span.end;
   }
-  return usable.map((candidate) => candidate.text);
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts.join("");
 }
 
 function truncatedError(text: string, extracted: string): LlmJsonExtractError {
@@ -329,6 +392,16 @@ function truncatedError(text: string, extracted: string): LlmJsonExtractError {
   });
 }
 
+function noCandidateError(text: string, firstTruncated: string | undefined): LlmJsonExtractError {
+  if (firstTruncated !== undefined) return truncatedError(text, firstTruncated);
+  return new LlmJsonExtractError({
+    message: "No JSON-like content found in input",
+    stage: "extract",
+    raw: text,
+    extracted: null,
+  });
+}
+
 /**
  * Extract a JSON string from LLM output without parsing it.
  *
@@ -337,8 +410,10 @@ function truncatedError(text: string, extracted: string): LlmJsonExtractError {
  * multiple candidates, use {@link extractJson}.
  */
 export function extractJsonString(text: string, options: ExtractOptions = {}): string | null {
-  const [first] = extractJsonCandidates(text, options);
-  return first ?? null;
+  for (const candidate of iterCandidates(text, options, false)) {
+    return candidate.text;
+  }
+  return null;
 }
 
 /**
@@ -351,26 +426,34 @@ export function extractJsonString(text: string, options: ExtractOptions = {}): s
  * is not set.
  */
 export function extractJson(text: string, options: ExtractOptions = {}): unknown {
-  const candidates = usableCandidates(text, options);
+  const allowTruncated = options.allowTruncated ?? false;
   const repair = options.repair ?? true;
   // Two-pass: prefer object/array results over primitives, because repair can
   // turn bare words ("nope") into JSON strings, which would mask a
   // later candidate that holds the real structured answer.
+  let sawUsable = false;
+  let firstTruncated: string | undefined;
   let firstError: { error: unknown; extracted: string } | undefined;
   let primitiveFallback: { value: unknown; extracted: string } | undefined;
-  for (const candidate of candidates) {
-    const parsed = tryParse(candidate, repair);
+  for (const candidate of iterCandidates(text, options, !allowTruncated)) {
+    if (!allowTruncated && candidate.truncated) {
+      firstTruncated ??= candidate.text;
+      continue;
+    }
+    sawUsable = true;
+    const parsed = tryParse(candidate.text, repair);
     if (parsed.ok) {
       if (isStructured(parsed.value)) return parsed.value;
       if (primitiveFallback === undefined) {
-        primitiveFallback = { value: parsed.value, extracted: candidate };
+        primitiveFallback = { value: parsed.value, extracted: candidate.text };
       }
       continue;
     }
     if (firstError === undefined) {
-      firstError = { error: parsed.error, extracted: candidate };
+      firstError = { error: parsed.error, extracted: candidate.text };
     }
   }
+  if (!sawUsable) throw noCandidateError(text, firstTruncated);
   if (primitiveFallback !== undefined) return primitiveFallback.value;
   const error = firstError?.error;
   throw new LlmJsonExtractError({
@@ -469,34 +552,43 @@ export function extractJsonWith<T>(
   options: ExtractOptions = {},
 ): T {
   const validate = toValidateFn(validator);
-  const candidates = usableCandidates(text, options);
+  const allowTruncated = options.allowTruncated ?? false;
   const repair = options.repair ?? true;
   // Two passes: try structured (object/array) candidates first, then primitives.
   // Validators that reject primitives won't be tricked by repair turning
   // stray words into JSON strings.
+  let sawUsable = false;
+  let firstTruncated: string | undefined;
   let lastError: unknown;
   let lastCandidate: string | null = null;
   let lastStage: "parse" | "validate" = "parse";
   // Remember the first structured validation failure so a later primitive
-  // candidate failing validation cannot overwrite it, and remember the first
-  // parse failure in case no candidate parses at all.
+  // candidate failing validation cannot overwrite it, the first primitive
+  // validation failure if no structured candidate parsed, and the first parse
+  // failure in case no candidate parses at all.
   let structuredValidationError: { error: unknown; extracted: string } | undefined;
+  let firstPrimitiveValidationError: { error: unknown; extracted: string } | undefined;
   let firstParseError: { error: unknown; extracted: string } | undefined;
   const primitives: { value: unknown; extracted: string }[] = [];
-  for (const candidate of candidates) {
-    lastCandidate = candidate;
-    const parsed = tryParse(candidate, repair);
+  for (const candidate of iterCandidates(text, options, !allowTruncated)) {
+    if (!allowTruncated && candidate.truncated) {
+      firstTruncated ??= candidate.text;
+      continue;
+    }
+    sawUsable = true;
+    lastCandidate = candidate.text;
+    const parsed = tryParse(candidate.text, repair);
     if (!parsed.ok) {
       if (lastStage === "parse") {
         lastError = parsed.error;
       }
       if (firstParseError === undefined) {
-        firstParseError = { error: parsed.error, extracted: candidate };
+        firstParseError = { error: parsed.error, extracted: candidate.text };
       }
       continue;
     }
     if (!isStructured(parsed.value)) {
-      primitives.push({ value: parsed.value, extracted: candidate });
+      primitives.push({ value: parsed.value, extracted: candidate.text });
       continue;
     }
     try {
@@ -506,10 +598,11 @@ export function extractJsonWith<T>(
       lastStage = "validate";
       lastError = err;
       if (structuredValidationError === undefined) {
-        structuredValidationError = { error: err, extracted: candidate };
+        structuredValidationError = { error: err, extracted: candidate.text };
       }
     }
   }
+  if (!sawUsable) throw noCandidateError(text, firstTruncated);
   for (const p of primitives) {
     lastCandidate = p.extracted;
     try {
@@ -518,12 +611,19 @@ export function extractJsonWith<T>(
       if (err instanceof AsyncValidatorError) throw new TypeError(err.message);
       lastStage = "validate";
       lastError = err;
+      if (firstPrimitiveValidationError === undefined) {
+        firstPrimitiveValidationError = { error: err, extracted: p.extracted };
+      }
     }
   }
   if (structuredValidationError !== undefined) {
     lastStage = "validate";
     lastError = structuredValidationError.error;
     lastCandidate = structuredValidationError.extracted;
+  } else if (firstPrimitiveValidationError !== undefined) {
+    lastStage = "validate";
+    lastError = firstPrimitiveValidationError.error;
+    lastCandidate = firstPrimitiveValidationError.extracted;
   } else if (lastStage === "parse" && firstParseError !== undefined) {
     lastError = firstParseError.error;
     lastCandidate = firstParseError.extracted;
@@ -624,7 +724,10 @@ function toValidateFn<T>(
       return syncResult.value;
     };
   }
-  return validator;
+  if (typeof validator === "function") return validator;
+  throw new TypeError(
+    "extractJsonWith requires a validator function, a schema with .parse(), or a Standard Schema v1 object",
+  );
 }
 
 function isStructured(value: unknown): boolean {

@@ -46,22 +46,54 @@ try {
     throw new Error("published package must not have runtime dependencies");
   }
 
+  // Library bundles must remain Browser/Edge-safe with zero Node-only imports.
+  for (const entry of ["dist/index.js", "dist/index.cjs"]) {
+    const bundle = readFileSync(join(tempDir, "node_modules", name, entry), "utf8");
+    assert.doesNotMatch(
+      bundle,
+      /["']node:|process\.|Buffer\./,
+      `${entry} must not reference Node-only APIs`,
+    );
+  }
+
   const esmTest = `
     import assert from "node:assert/strict";
-    import { extractJson, extractJsonString } from "${name}";
+    import { extractJson, extractJsonString, extractJsonWith } from "${name}";
     const sample = ${JSON.stringify(sample)};
     const expected = ${JSON.stringify(expected)};
     assert.deepEqual(extractJson(sample), expected);
     assert.equal(extractJsonString(sample), ${JSON.stringify(expectedExtracted)});
+    const standardSchema = {
+      "~standard": {
+        version: 1,
+        vendor: "smoke",
+        validate: (v) =>
+          typeof v === "object" && v !== null && "count" in v
+            ? { value: v }
+            : { issues: [{ message: "missing count" }] },
+      },
+    };
+    assert.deepEqual(extractJsonWith(sample, standardSchema), expected);
   `;
 
   const cjsTest = `
     const assert = require("node:assert/strict");
-    const { extractJson, extractJsonString } = require("${name}");
+    const { extractJson, extractJsonString, extractJsonWith } = require("${name}");
     const sample = ${JSON.stringify(sample)};
     const expected = ${JSON.stringify(expected)};
     assert.deepEqual(extractJson(sample), expected);
     assert.equal(extractJsonString(sample), ${JSON.stringify(expectedExtracted)});
+    const standardSchema = {
+      "~standard": {
+        version: 1,
+        vendor: "smoke",
+        validate: (v) =>
+          typeof v === "object" && v !== null && "count" in v
+            ? { value: v }
+            : { issues: [{ message: "missing count" }] },
+      },
+    };
+    assert.deepEqual(extractJsonWith(sample, standardSchema), expected);
   `;
 
   run(process.execPath, ["-e", "require('node:fs').mkdirSync(process.argv[1])", consumerDir]);

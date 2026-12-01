@@ -1,5 +1,4 @@
-import { skipWhitespace } from "./bare.js";
-import { isCutOffBody } from "./tags.js";
+import { isCutOffJsonBody, skipWhitespace } from "./bare.js";
 
 const JSON_FENCE_LANGS: ReadonlySet<string> = new Set([
   "json",
@@ -8,7 +7,6 @@ const JSON_FENCE_LANGS: ReadonlySet<string> = new Set([
   "jsonl",
   "ndjson",
 ]);
-const BLOCK_FENCE_INFO = /^([A-Za-z0-9_+-]*)[ \t]*$/;
 const INFO_STRING_LANG = /^([A-Za-z0-9_+-]*)(?:$|[ \t:{])/;
 const INLINE_JSON_FENCE_PREFIX = /^(?:json(?:c|5|l)?|ndjson)[ \t]/i;
 
@@ -24,6 +22,22 @@ function looksLikeFenceJsonBody(body: string): boolean {
   const start = skipWhitespace(body, 0);
   const first = body[start];
   return first === "{" || first === "[" || first === '"';
+}
+
+function matchTrailingJsonLang(text: string, from: number, lineEnd: number): string | null {
+  let i = from;
+  const maxWordEnd = Math.min(lineEnd, from + 7);
+  while (i < maxWordEnd) {
+    const c = text.charCodeAt(i);
+    const isAlnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+    if (!isAlnum) break;
+    i++;
+  }
+  if (i === from) return null;
+  const lang = text.slice(from, i).toLowerCase();
+  if (!JSON_FENCE_LANGS.has(lang)) return null;
+  while (i < lineEnd && (text[i] === " " || text[i] === "\t")) i++;
+  return i === lineEnd ? lang : null;
 }
 
 function isClosingFenceLine(
@@ -42,22 +56,6 @@ function isClosingFenceLine(
   return i === lineEnd;
 }
 
-function nextFenceOpener(
-  text: string,
-  from: number,
-  lineEnd: number,
-): { start: number; char: "`" | "~" } | null {
-  const tickIdx = text.indexOf("```", from);
-  const tildeIdx = text.indexOf("~~~", from);
-  const validTick = tickIdx !== -1 && tickIdx < lineEnd ? tickIdx : -1;
-  const validTilde = tildeIdx !== -1 && tildeIdx < lineEnd ? tildeIdx : -1;
-  if (validTick === -1 && validTilde === -1) return null;
-  if (validTilde === -1 || (validTick !== -1 && validTick < validTilde)) {
-    return { start: validTick, char: "`" };
-  }
-  return { start: validTilde, char: "~" };
-}
-
 /**
  * Linear-time CommonMark-aware code fence scanner.
  *
@@ -68,6 +66,55 @@ function nextFenceOpener(
  * detects unclosed fences at EOF (stop sequence or token-limit truncation).
  */
 export function findAllCodeFences(text: string): FenceMatch[] {
+  let nextTick = text.indexOf("```", 0);
+  let nextTilde = text.indexOf("~~~", 0);
+  if (nextTick === -1 && nextTilde === -1) return [];
+
+  const nextOpenerOnLine = (
+    from: number,
+    lineEnd: number,
+  ): { start: number; char: "`" | "~" } | null => {
+    if (nextTick !== -1 && nextTick < from) nextTick = text.indexOf("```", from);
+    if (nextTilde !== -1 && nextTilde < from) nextTilde = text.indexOf("~~~", from);
+    const validTick = nextTick !== -1 && nextTick < lineEnd ? nextTick : -1;
+    const validTilde = nextTilde !== -1 && nextTilde < lineEnd ? nextTilde : -1;
+    if (validTick === -1 && validTilde === -1) return null;
+    if (validTilde === -1 || (validTick !== -1 && validTick < validTilde)) {
+      return { start: validTick, char: "`" };
+    }
+    return { start: validTilde, char: "~" };
+  };
+
+  // Find the first closing run of `fenceLen` `fenceChar`s within `[from, lineEnd)`
+  // while keeping the monotonic `nextTick`/`nextTilde` cursors up to date.
+  const findCloseOnLine = (
+    from: number,
+    lineEnd: number,
+    fenceChar: "`" | "~",
+    fenceLen: number,
+  ): number => {
+    const triple = fenceChar === "`" ? "```" : "~~~";
+    let cursor = fenceChar === "`" ? nextTick : nextTilde;
+    const closingRun = fenceLen === 3 ? triple : fenceChar.repeat(fenceLen);
+    let searchFrom = from;
+    while (searchFrom < lineEnd) {
+      if (cursor !== -1 && cursor < searchFrom) cursor = text.indexOf(triple, searchFrom);
+      if (cursor === -1 || cursor >= lineEnd) break;
+      if (fenceLen === 3 || (cursor + fenceLen <= lineEnd && text.startsWith(closingRun, cursor))) {
+        if (fenceChar === "`") nextTick = cursor;
+        else nextTilde = cursor;
+        return cursor;
+      }
+      // Skip past this shorter run of `fenceChar`s.
+      let skip = cursor + 3;
+      while (skip < lineEnd && text[skip] === fenceChar) skip++;
+      searchFrom = skip;
+    }
+    if (fenceChar === "`") nextTick = cursor;
+    else nextTilde = cursor;
+    return -1;
+  };
+
   const labeled: FenceMatch[] = [];
   const bare: FenceMatch[] = [];
   let openFence: {
@@ -116,6 +163,15 @@ export function findAllCodeFences(text: string): FenceMatch[] {
       continue;
     }
 
+    // Fast path: skip lines that contain no cached fence marker.
+    const hasMarkerOnLine =
+      (nextTick !== -1 && nextTick < lineEnd) || (nextTilde !== -1 && nextTilde < lineEnd);
+    if (!hasMarkerOnLine) {
+      prevLineEnd = lineEnd;
+      lineStart = nextLineStart;
+      continue;
+    }
+
     let firstNonSpace = lineStart;
     while (
       firstNonSpace < lineEnd &&
@@ -126,21 +182,22 @@ export function findAllCodeFences(text: string): FenceMatch[] {
 
     let pos = firstNonSpace;
     while (pos < lineEnd) {
-      const opener = nextFenceOpener(text, pos, lineEnd);
+      const opener = nextOpenerOnLine(pos, lineEnd);
       if (opener === null) break;
       const runStart = opener.start;
       const fenceChar = opener.char;
       let runEnd = runStart + 3;
       while (runEnd < lineEnd && text[runEnd] === fenceChar) runEnd++;
       const fenceLen = runEnd - runStart;
-      const closingRun = fenceChar.repeat(fenceLen);
-      const rest = text.slice(runEnd, lineEnd);
 
-      const inlineJson = INLINE_JSON_FENCE_PREFIX.exec(rest);
+      // Only inspect the first 8 chars for an inline JSON prefix to avoid slicing
+      // the full remainder of very long lines on repeated markers.
+      const prefixSample = text.slice(runEnd, Math.min(lineEnd, runEnd + 8));
+      const inlineJson = INLINE_JSON_FENCE_PREFIX.exec(prefixSample);
       if (inlineJson !== null) {
         const bodyStart = runEnd + inlineJson[0].length;
-        const closeIdx = text.indexOf(closingRun, bodyStart);
-        if (closeIdx !== -1 && closeIdx < lineEnd) {
+        const closeIdx = findCloseOnLine(bodyStart, lineEnd, fenceChar, fenceLen);
+        if (closeIdx !== -1) {
           labeled.push({
             body: text.slice(bodyStart, closeIdx),
             labeled: true,
@@ -153,26 +210,25 @@ export function findAllCodeFences(text: string): FenceMatch[] {
         }
         // No inline close on this line: if at start of line with no backticks in
         // the info string (e.g. ` ```json title="out.json"`), open a block fence.
-        if (
-          hasNextLine &&
-          runStart === firstNonSpace &&
-          !(fenceChar === "`" && rest.includes("`"))
-        ) {
-          const langMatch = INFO_STRING_LANG.exec(rest);
-          openFence = {
-            lang: (langMatch?.[1] ?? "").toLowerCase(),
-            fenceChar,
-            fenceLen,
-            openStart: runStart,
-            bodyStart: nextLineStart,
-          };
+        if (hasNextLine && runStart === firstNonSpace) {
+          const rest = text.slice(runEnd, lineEnd);
+          if (!(fenceChar === "`" && rest.includes("`"))) {
+            const langMatch = INFO_STRING_LANG.exec(rest);
+            openFence = {
+              lang: (langMatch?.[1] ?? "").toLowerCase(),
+              fenceChar,
+              fenceLen,
+              openStart: runStart,
+              bodyStart: nextLineStart,
+            };
+          }
         }
         break;
       }
 
-      if (text[runEnd] === " " || text[runEnd] === "\t") {
-        const closeIdx = text.indexOf(closingRun, runEnd + 1);
-        if (closeIdx !== -1 && closeIdx < lineEnd) {
+      if (runEnd < lineEnd && (text[runEnd] === " " || text[runEnd] === "\t")) {
+        const closeIdx = findCloseOnLine(runEnd + 1, lineEnd, fenceChar, fenceLen);
+        if (closeIdx !== -1) {
           bare.push({
             body: text.slice(runEnd + 1, closeIdx),
             labeled: false,
@@ -183,35 +239,64 @@ export function findAllCodeFences(text: string): FenceMatch[] {
           pos = closeIdx + fenceLen;
           continue;
         }
-        if (hasNextLine && runStart === firstNonSpace && rest.trim().length === 0) {
-          openFence = {
-            lang: "",
-            fenceChar,
-            fenceLen,
-            openStart: runStart,
-            bodyStart: nextLineStart,
-          };
+        // CommonMark allows spaces/tabs between the opening fence and info string
+        // (e.g. ` ``` json ` or ` ``` python `). Mid-line openers also accept an
+        // explicit JSON-family language tag (`Here: ``` json\n`).
+        if (hasNextLine) {
+          if (runStart === firstNonSpace) {
+            const rest = text.slice(runEnd, lineEnd);
+            if (!(fenceChar === "`" && rest.includes("`"))) {
+              const trimmedInfo = rest.trimStart();
+              const langMatch = INFO_STRING_LANG.exec(trimmedInfo);
+              if (langMatch !== null) {
+                openFence = {
+                  lang: (langMatch[1] ?? "").toLowerCase(),
+                  fenceChar,
+                  fenceLen,
+                  openStart: runStart,
+                  bodyStart: nextLineStart,
+                };
+              }
+            }
+          } else {
+            let langStart = runEnd;
+            while (langStart < lineEnd && (text[langStart] === " " || text[langStart] === "\t")) {
+              langStart++;
+            }
+            const lang = matchTrailingJsonLang(text, langStart, lineEnd);
+            if (lang !== null) {
+              openFence = {
+                lang,
+                fenceChar,
+                fenceLen,
+                openStart: runStart,
+                bodyStart: nextLineStart,
+              };
+            }
+          }
         }
         break;
       }
 
-      if (hasNextLine && !(fenceChar === "`" && rest.includes("`"))) {
+      if (hasNextLine) {
         if (runStart === firstNonSpace) {
-          const langMatch = INFO_STRING_LANG.exec(rest);
-          if (langMatch !== null) {
-            openFence = {
-              lang: (langMatch[1] ?? "").toLowerCase(),
-              fenceChar,
-              fenceLen,
-              openStart: runStart,
-              bodyStart: nextLineStart,
-            };
-            break;
+          const rest = text.slice(runEnd, lineEnd);
+          if (!(fenceChar === "`" && rest.includes("`"))) {
+            const langMatch = INFO_STRING_LANG.exec(rest);
+            if (langMatch !== null) {
+              openFence = {
+                lang: (langMatch[1] ?? "").toLowerCase(),
+                fenceChar,
+                fenceLen,
+                openStart: runStart,
+                bodyStart: nextLineStart,
+              };
+              break;
+            }
           }
         } else {
-          const infoMatch = BLOCK_FENCE_INFO.exec(rest);
-          const lang = (infoMatch?.[1] ?? "").toLowerCase();
-          if (infoMatch !== null && JSON_FENCE_LANGS.has(lang)) {
+          const lang = matchTrailingJsonLang(text, runEnd, lineEnd);
+          if (lang !== null) {
             openFence = {
               lang,
               fenceChar,
@@ -237,12 +322,12 @@ export function findAllCodeFences(text: string): FenceMatch[] {
       labeled.push({
         body,
         labeled: true,
-        truncated: isCutOffBody(body),
+        truncated: isCutOffJsonBody(body),
         start: openFence.openStart,
         end: text.length,
       });
     } else if (openFence.lang === "") {
-      const truncated = isCutOffBody(body);
+      const truncated = isCutOffJsonBody(body);
       if (truncated || looksLikeFenceJsonBody(body)) {
         bare.push({
           body,

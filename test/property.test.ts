@@ -104,6 +104,9 @@ describe("properties", () => {
       "~~~",
       '"""',
       "'''",
+      'r"',
+      'b"',
+      'rb"""',
       "&quot;",
       "//",
       "/*",
@@ -116,7 +119,13 @@ describe("properties", () => {
       "\\u{1F600}",
       "\\x27",
       "new Date(",
+      "bson.ObjectId(",
       "NumberLong(",
+      "(",
+      ")",
+      "# ",
+      "/}/g",
+      "/['\"]/g",
     );
     fc.assert(
       fc.property(

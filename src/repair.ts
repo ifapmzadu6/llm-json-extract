@@ -1,4 +1,5 @@
 import {
+  ASCII_BACKTICK_QUOTES,
   ASCII_DOUBLE_QUOTES,
   ASCII_SINGLE_QUOTES,
   closingQuotesFor,
@@ -10,8 +11,9 @@ import {
 const QUOTE_FAMILY_INDEX: ReadonlyMap<ReadonlySet<string>, number> = new Map([
   [ASCII_DOUBLE_QUOTES, 0],
   [ASCII_SINGLE_QUOTES, 1],
-  [DOUBLE_QUOTES, 2],
-  [SINGLE_QUOTES, 3],
+  [ASCII_BACKTICK_QUOTES, 2],
+  [DOUBLE_QUOTES, 3],
+  [SINGLE_QUOTES, 4],
 ]);
 const ESCAPE_CHARACTERS: ReadonlyMap<string, string> = new Map([
   ['"', '"'],
@@ -25,7 +27,7 @@ const ESCAPE_CHARACTERS: ReadonlyMap<string, string> = new Map([
   ["t", "\t"],
   ["v", "\v"],
 ]);
-const MAX_NESTING_DEPTH = 2048;
+const MAX_NESTING_DEPTH = 1024;
 const KEYWORDS: ReadonlyArray<readonly [string, string]> = [
   ["false", "false"],
   ["null", "null"],
@@ -84,11 +86,11 @@ export function isWordApostrophe(input: string, index: number): boolean {
     const after = input[next + keyword.length];
     if (after === undefined || isWhitespace(after) || ",}]".includes(after)) return false;
   }
-  if (isIdentifierStart(char)) {
+  if (isUnicodeWordStart(char)) {
     for (let i = next + 1; i < input.length; i++) {
       const current = input[i];
       if (current === ":") return false;
-      if (!isIdentifierPart(current) && current !== "-" && !isWhitespace(current)) break;
+      if (!isUnicodeWordPart(current) && current !== "-" && !isWhitespace(current)) break;
     }
   }
   return true;
@@ -96,8 +98,10 @@ export function isWordApostrophe(input: string, index: number): boolean {
 
 class JsonRepairParser {
   private pendingArraySplit = false;
-  private functionCallDepth = 0;
+  private parenDepth = 0;
   private depth = 0;
+  private exceededNestingDepth = false;
+  private lastValueWasUnquoted = false;
   /** Strings closed at end of input rather than by a quote (truncation). */
   private unterminatedStrings = 0;
   private position = 0;
@@ -115,6 +119,7 @@ class JsonRepairParser {
   private enterNesting(): void {
     this.depth++;
     if (this.depth > MAX_NESTING_DEPTH) {
+      this.exceededNestingDepth = true;
       throw this.syntaxError("Maximum nesting depth exceeded");
     }
   }
@@ -125,55 +130,61 @@ class JsonRepairParser {
   }
 
   repair(): string {
-    this.skipIgnorable();
+    this.skipIgnorable(true);
     if (this.atEnd()) throw this.syntaxError("Expected a JSON value");
 
     const values = [this.parseValue()];
-    let separator = this.skipIgnorable();
+    let separator = this.skipIgnorable(true);
+    let sawComma = false;
 
-    // A comma after the root value is just a trailing comma.
+    // A comma after the root value is either a trailing comma or separates
+    // top-level containers (e.g. `{"a": 1}, {"a": 2}`).
     if (this.peek() === ",") {
       const splitArray = this.pendingArraySplit;
       this.pendingArraySplit = false;
       this.position++;
-      separator = this.skipIgnorable();
+      separator = this.skipIgnorable(true);
       if (this.atEnd()) return values[0]!;
+      sawComma = true;
 
       // jsonrepair 3.15 interprets a doubled comma inside a top-level array
       // as the end of that array followed by more root values.
       if (splitArray) {
+        sawComma = false;
         while (!this.atEnd() && this.canStartValueAt(this.position)) {
           values.push(this.parseValue());
-          separator = this.skipIgnorable();
+          separator = this.skipIgnorable(true);
           if (this.peek() !== ",") break;
           this.pendingArraySplit = false;
           this.position++;
-          separator = this.skipIgnorable();
+          separator = this.skipIgnorable(true);
         }
       }
     }
 
-    // Retain useful support for newline-delimited JSON while keeping unrelated
-    // trailing prose an error. Only containers qualify: otherwise a closing
-    // "Hope this helps!" line would silently wrap the answer in an array.
+    // Retain useful support for newline- or comma-delimited containers while
+    // keeping unrelated trailing prose an error. Only containers qualify:
+    // otherwise a closing "Hope this helps!" line would silently wrap the
+    // answer in an array.
     while (
       !this.atEnd() &&
-      separator.sawNewline &&
+      (separator.sawNewline || sawComma) &&
       isContainer(values[0]!) &&
       (this.peek() === "{" || this.peek() === "[")
     ) {
       values.push(this.parseValue());
-      separator = this.skipIgnorable();
-      if (this.peek() === ",") {
+      separator = this.skipIgnorable(true);
+      sawComma = this.peek() === ",";
+      if (sawComma) {
         this.position++;
-        separator = this.skipIgnorable();
+        separator = this.skipIgnorable(true);
       }
     }
 
     // Extra closing brackets are a common streaming/truncation artifact.
     while (this.peek() === "}" || this.peek() === "]") {
       this.position++;
-      this.skipIgnorable();
+      this.skipIgnorable(true);
     }
 
     if (!this.atEnd()) {
@@ -186,27 +197,34 @@ class JsonRepairParser {
   private parseValue(): string {
     this.skipIgnorable();
     const char = this.peek();
+    let result: string | null = null;
 
-    if (char === "{") return this.parseObject();
-    if (char === "[") return this.parseArray();
-    if (isQuote(char) || this.startsEscapedString() || this.startsHtmlQuotedString()) {
-      return this.parseString();
+    if (char === "{") result = this.parseObject();
+    else if (char === "[") result = this.parseArray();
+    else if (char === "(") result = this.tryParseParenthesized();
+
+    if (result === null) {
+      if (isQuote(char) || this.startsEscapedString() || this.startsHtmlQuotedString()) {
+        result = this.parseString();
+      } else if (char === "/" && this.peek(1) !== "/" && this.peek(1) !== "*") {
+        result = this.tryParseRegularExpression();
+      }
     }
-    if (char === "/" && this.peek(1) !== "/" && this.peek(1) !== "*") {
-      const regex = this.tryParseRegularExpression();
-      if (regex !== null) return regex;
+    if (result === null) {
+      const pythonString = this.tryParsePythonPrefixedStringValue();
+      if (pythonString !== null) result = this.parseStringWithInitial(pythonString);
     }
+    if (result === null) result = this.tryParseFunctionCall();
+    if (result === null) result = this.tryParseKeyword();
+    if (result === null) result = this.tryParseNumber();
 
-    const functionValue = this.tryParseFunctionCall();
-    if (functionValue !== null) return functionValue;
-
-    const keyword = this.tryParseKeyword();
-    if (keyword !== null) return keyword;
-
-    const number = this.tryParseNumber();
-    if (number !== null) return number;
-
-    return this.parseUnquotedValue();
+    if (result !== null) {
+      this.lastValueWasUnquoted = false;
+      return result;
+    }
+    const unquoted = this.parseUnquotedValue();
+    this.lastValueWasUnquoted = true;
+    return unquoted;
   }
 
   private parseObject(): string {
@@ -216,10 +234,10 @@ class JsonRepairParser {
       const entries: string[] = [];
 
       while (true) {
-        this.skipIgnorable();
+        this.skipIgnorable(true);
         while (this.peek() === ",") {
           this.position++;
-          this.skipIgnorable();
+          this.skipIgnorable(true);
         }
 
         if (this.peek() === "}") {
@@ -264,7 +282,7 @@ class JsonRepairParser {
         }
         entries.push(`${key}:${value}`);
 
-        this.skipIgnorable();
+        this.skipIgnorable(true);
         if (missingColonBeforeKeyword && this.peek() === ",") {
           throw this.syntaxError("Expected ':' after object key");
         }
@@ -299,14 +317,14 @@ class JsonRepairParser {
       const values: string[] = [];
 
       while (true) {
-        this.skipIgnorable();
+        this.skipIgnorable(true, true);
         if (values.length === 0 && this.peek() === ",") {
           this.position++;
-          this.skipIgnorable();
+          this.skipIgnorable(true, true);
           if (this.peek() === ",") {
             const checkpoint = this.position;
             this.position++;
-            this.skipIgnorable();
+            this.skipIgnorable(true, true);
             if (this.peek() === "]") {
               this.position++;
               break;
@@ -322,7 +340,7 @@ class JsonRepairParser {
           // without accepting empty array elements in the middle.
           const checkpoint = this.position;
           this.position++;
-          this.skipIgnorable();
+          this.skipIgnorable(true, true);
           if (this.peek() === "]") {
             this.position++;
             break;
@@ -345,7 +363,7 @@ class JsonRepairParser {
         if (this.skipEllipsis()) continue;
 
         values.push(this.parseValue());
-        this.skipIgnorable();
+        this.skipIgnorable(true);
         if (this.peek() === ",") {
           this.pendingArraySplit = false;
           this.position++;
@@ -372,6 +390,8 @@ class JsonRepairParser {
     if (isQuote(this.peek()) || this.startsEscapedString() || this.startsHtmlQuotedString()) {
       return JSON.stringify(this.parseStringValue());
     }
+    const pythonKey = this.tryParsePythonPrefixedStringValue();
+    if (pythonKey !== null) return JSON.stringify(pythonKey);
 
     const start = this.position;
     while (!this.atEnd()) {
@@ -561,7 +581,11 @@ class JsonRepairParser {
   }
 
   private parseString(): string {
-    let value = this.parseStringValue();
+    return this.parseStringWithInitial(this.parseStringValue());
+  }
+
+  private parseStringWithInitial(initial: string): string {
+    let value = initial;
     while (true) {
       const checkpoint = this.position;
       this.skipIgnorable();
@@ -572,6 +596,11 @@ class JsonRepairParser {
 
       this.position++;
       this.skipIgnorable();
+      const nextPrefixed = this.tryParsePythonPrefixedStringValue();
+      if (nextPrefixed !== null) {
+        value += nextPrefixed;
+        continue;
+      }
       if (!isQuote(this.peek()) && !this.startsEscapedString() && !this.startsHtmlQuotedString()) {
         this.position = checkpoint;
         break;
@@ -579,6 +608,92 @@ class JsonRepairParser {
       value += this.parseStringValue();
     }
     return JSON.stringify(value);
+  }
+
+  private tryParsePythonPrefixedStringValue(): string | null {
+    // Do not accept Python-prefixed strings when validating closed containers
+    // during bare-JSON recovery, so desynchronized fragments like `[b'":"'a[b]`
+    // cannot be mistaken for complete containers.
+    if (this.requireCompleteDelimiters) return null;
+    const first = this.peek();
+    if (first === undefined) return null;
+    const second = this.peek(1);
+    const third = this.peek(2);
+
+    let prefixLen = 0;
+    let isRaw = false;
+    const c1 = first.toLowerCase();
+    if (
+      (c1 === "r" || c1 === "b" || c1 === "u" || c1 === "f") &&
+      (second === '"' || second === "'")
+    ) {
+      prefixLen = 1;
+      isRaw = c1 === "r";
+    } else if (second !== undefined && (third === '"' || third === "'")) {
+      const pair = c1 + second.toLowerCase();
+      if (pair === "rb" || pair === "br" || pair === "rf" || pair === "fr") {
+        prefixLen = 2;
+        isRaw = true;
+      }
+    }
+    if (prefixLen === 0) return null;
+
+    this.position += prefixLen;
+    if (!isRaw) return this.parseStringValue();
+    return this.parseRawStringValue(this.peek()!);
+  }
+
+  private parseRawStringValue(quote: string): string {
+    if (
+      this.input[this.position + 1] === quote &&
+      this.input[this.position + 2] === quote &&
+      this.input[this.position + 3] !== undefined &&
+      !":,}]".includes(this.input[this.position + 3]!)
+    ) {
+      const delimiter = quote.repeat(3);
+      this.position += 3;
+      let value = "";
+      while (!this.atEnd()) {
+        if (this.input.startsWith(delimiter, this.position)) {
+          if (value.length > 0 && this.input[this.position + 3] === quote) {
+            value += quote;
+            this.position++;
+            continue;
+          }
+          this.position += 3;
+          return value;
+        }
+        const char = this.peek()!;
+        if (char === "\\" && (this.peek(1) === "\\" || this.peek(1) === quote)) {
+          value += `\\${this.peek(1)!}`;
+          this.position += 2;
+          continue;
+        }
+        value += char;
+        this.position++;
+      }
+      this.missingCloser("quote");
+      return trimJsonWhitespaceEnd(value);
+    }
+
+    this.position++;
+    let value = "";
+    while (!this.atEnd()) {
+      const char = this.peek()!;
+      if (char === "\\" && (this.peek(1) === "\\" || this.peek(1) === quote)) {
+        value += `\\${this.peek(1)!}`;
+        this.position += 2;
+        continue;
+      }
+      if (char === quote) {
+        this.position++;
+        return value;
+      }
+      value += char;
+      this.position++;
+    }
+    this.missingCloser("quote");
+    return trimJsonWhitespaceEnd(value);
   }
 
   private parseEscapeSequence(): string {
@@ -596,19 +711,16 @@ class JsonRepairParser {
       if (this.peek(1) === "{") {
         let cursor = this.position + 2;
         const hexStart = cursor;
-        while (
-          cursor < this.input.length &&
-          isHexDigit(this.input[cursor]) &&
-          cursor - hexStart < 6
-        ) {
+        let codePoint = 0;
+        while (cursor < this.input.length && isHexDigit(this.input[cursor])) {
+          if (codePoint <= 0x10ffff) {
+            codePoint = codePoint * 16 + Number.parseInt(this.input[cursor]!, 16);
+          }
           cursor++;
         }
-        if (cursor > hexStart && this.input[cursor] === "}") {
-          const codePoint = Number.parseInt(this.input.slice(hexStart, cursor), 16);
-          if (codePoint <= 0x10ffff) {
-            this.position = cursor + 1;
-            return String.fromCodePoint(codePoint);
-          }
+        if (cursor > hexStart && this.input[cursor] === "}" && codePoint <= 0x10ffff) {
+          this.position = cursor + 1;
+          return String.fromCodePoint(codePoint);
         }
         if (cursor >= this.input.length) {
           this.position = this.input.length;
@@ -633,6 +745,10 @@ class JsonRepairParser {
       if (/^[\da-fA-F]{2}$/.test(hex)) {
         this.position += 3;
         return String.fromCharCode(Number.parseInt(hex, 16));
+      }
+      if (this.position + 3 >= this.input.length && /^[\da-fA-F]*$/.test(hex)) {
+        this.position = this.input.length;
+        return "";
       }
     }
 
@@ -659,16 +775,17 @@ class JsonRepairParser {
   private tryParseKeyword(): string | null {
     for (const [source, repaired] of KEYWORDS) {
       if (!this.input.startsWith(source, this.position)) continue;
-      const next = this.peek(source.length);
+      const boundaryIndex = this.position + source.length;
+      const next = this.input[boundaryIndex];
       if (
         next !== undefined &&
-        !isValueBoundary(next) &&
+        !this.isValueBoundaryAt(boundaryIndex) &&
         !isQuote(next) &&
-        !this.input.startsWith("...", this.position + source.length)
+        !this.input.startsWith("...", boundaryIndex)
       ) {
         continue;
       }
-      this.position += source.length;
+      this.position = boundaryIndex;
       return repaired;
     }
     return null;
@@ -681,8 +798,7 @@ class JsonRepairParser {
     const leadingPlus = this.input[cursor] === "+";
     if (leadingPlus || this.input[cursor] === "-") {
       cursor++;
-      const afterSign = this.input[cursor];
-      if (!leadingPlus && (afterSign === undefined || isValueBoundary(afterSign))) {
+      if (!leadingPlus && this.isValueBoundaryAt(cursor)) {
         this.position = cursor;
         return "-0";
       }
@@ -702,7 +818,7 @@ class JsonRepairParser {
         afterFraction !== undefined &&
         afterFraction !== "e" &&
         afterFraction !== "E" &&
-        !isValueBoundary(afterFraction)
+        !this.isValueBoundaryAt(cursor)
       ) {
         return null;
       }
@@ -713,18 +829,12 @@ class JsonRepairParser {
       if (this.input[cursor] === "+" || this.input[cursor] === "-") cursor++;
       const exponentStart = cursor;
       while (isDigit(this.input[cursor])) cursor++;
-      const afterExponent = this.input[cursor];
-      if (
-        cursor === exponentStart &&
-        afterExponent !== undefined &&
-        !isValueBoundary(afterExponent)
-      ) {
+      if (cursor === exponentStart && !this.isValueBoundaryAt(cursor)) {
         return null;
       }
     }
 
-    const next = this.input[cursor];
-    if (next !== undefined && !isValueBoundary(next)) return null;
+    if (!this.isValueBoundaryAt(cursor)) return null;
 
     const raw = this.input.slice(start, cursor);
     this.position = cursor;
@@ -748,7 +858,7 @@ class JsonRepairParser {
         char === undefined ||
         isQuote(char) ||
         ",{}[]\n\r".includes(char) ||
-        (this.functionCallDepth > 0 && char === ")")
+        (this.parenDepth > 0 && char === ")")
       ) {
         break;
       }
@@ -756,6 +866,18 @@ class JsonRepairParser {
         char === "/" &&
         (this.peek(1) === "/" || this.peek(1) === "*") &&
         (this.position === start || isWhitespace(this.input[this.position - 1]))
+      ) {
+        break;
+      }
+      if (
+        char === "#" &&
+        this.position > start &&
+        isWhitespace(this.input[this.position - 1]) &&
+        (this.peek(1) === undefined ||
+          this.peek(1) === " " ||
+          this.peek(1) === "\t" ||
+          this.peek(1) === "\n" ||
+          this.peek(1) === "\r")
       ) {
         break;
       }
@@ -773,34 +895,191 @@ class JsonRepairParser {
     return value === "undefined" ? "null" : JSON.stringify(value);
   }
 
+  /**
+   * Parse Python tuples (`()`, `(42,)`, `(10, 20)`) as JSON arrays and unwrap
+   * parenthesized structured/literal values (`({"ok": true})`, `(42)`), while
+   * falling back to an unquoted string for prose like `{note: (optional) value}`.
+   */
+  private tryParseParenthesized(): string | null {
+    if (this.requireCompleteDelimiters || this.peek() !== "(") return null;
+    const checkpoint = this.position;
+    const isOutermost = this.parenDepth === 0;
+    this.enterNesting();
+    this.parenDepth++;
+    this.position++;
+
+    const values: string[] = [];
+    let sawComma = false;
+    let firstWasUnquoted = false;
+    let closed = false;
+    try {
+      this.skipIgnorable(true, true);
+      if (this.peek() === ")") {
+        this.position++;
+        closed = true;
+      } else {
+        while (!this.atEnd()) {
+          this.skipIgnorable(true, true);
+          if (this.peek() === ")") {
+            this.position++;
+            closed = true;
+            break;
+          }
+          if (this.peek() === "}" || this.peek() === "]") {
+            this.missingCloser(")");
+            break;
+          }
+          if (this.skipEllipsis()) continue;
+          const item = this.parseValue();
+          if (values.length === 0) firstWasUnquoted = this.lastValueWasUnquoted;
+          values.push(item);
+          this.skipIgnorable(true);
+          if (this.peek() === ",") {
+            sawComma = true;
+            this.position++;
+            continue;
+          }
+          if (this.peek() === ")") {
+            this.position++;
+            closed = true;
+            break;
+          }
+          if (this.peek() === "}" || this.peek() === "]" || this.atEnd()) {
+            this.missingCloser(")");
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      if (isOutermost && !this.exceededNestingDepth) {
+        this.position = checkpoint;
+        return null;
+      }
+      throw err;
+    } finally {
+      this.parenDepth--;
+      this.depth--;
+    }
+
+    if (isOutermost) {
+      const afterClose = this.position;
+      this.skipIgnorable(true);
+      const next = this.peek();
+      const validBoundary =
+        next === undefined || next === "," || next === "}" || next === "]" || next === ";";
+      const bareProseSingle = values.length === 1 && !sawComma && firstWasUnquoted;
+      if ((closed && !validBoundary) || bareProseSingle) {
+        this.position = checkpoint;
+        return null;
+      }
+      this.position = afterClose;
+    }
+
+    if (values.length === 1 && !sawComma) return values[0]!;
+    return `[${values.join(",")}]`;
+  }
+
   private tryParseFunctionCall(): string | null {
     if (!isIdentifierStart(this.peek())) return null;
 
+    const checkpoint = this.position;
     let next = this.position + 1;
     while (isIdentifierPart(this.input[next])) next++;
     const firstIdent = this.input.slice(this.position, next);
+    let calleeEnd = next;
+    while (this.input[calleeEnd] === "." && isIdentifierStart(this.input[calleeEnd + 1])) {
+      calleeEnd += 2;
+      while (isIdentifierPart(this.input[calleeEnd])) calleeEnd++;
+    }
+    let calleeName = this.input.slice(this.position, calleeEnd);
+    next = calleeEnd;
     while (isWhitespace(this.input[next])) next++;
     if (firstIdent === "new" && isIdentifierStart(this.input[next])) {
+      const ctorStart = next;
       next++;
       while (isIdentifierPart(this.input[next])) next++;
+      while (this.input[next] === "." && isIdentifierStart(this.input[next + 1])) {
+        next += 2;
+        while (isIdentifierPart(this.input[next])) next++;
+      }
+      calleeName = this.input.slice(ctorStart, next);
       while (isWhitespace(this.input[next])) next++;
     }
     if (this.input[next] !== "(") return null;
 
+    const isOutermost = this.parenDepth === 0;
     this.position = next + 1;
     this.enterNesting();
-    this.functionCallDepth++;
-    let value: string;
+    this.parenDepth++;
+    const args: string[] = [];
+    let closed = false;
     try {
-      value = this.parseValue();
+      this.skipIgnorable(true, true);
+      if (this.peek() !== ")") {
+        while (!this.atEnd()) {
+          this.skipIgnorable(true, true);
+          if (this.peek() === ")") break;
+          if (this.peek() === "}" || this.peek() === "]") break;
+          if (this.skipEllipsis()) continue;
+          args.push(this.parseValue());
+          this.skipIgnorable(true);
+          if (this.peek() === ",") {
+            this.position++;
+            continue;
+          }
+          break;
+        }
+      }
     } finally {
-      this.functionCallDepth--;
+      this.parenDepth--;
       this.depth--;
     }
-    this.skipIgnorable();
-    if (this.peek() === ")") this.position++;
+    this.skipIgnorable(true);
+    if (this.peek() === ")") {
+      this.position++;
+      closed = true;
+    } else {
+      this.missingCloser(")");
+    }
+
+    // If an outermost unquoted-looking call like `item(1) and more` is followed
+    // by trailing prose on the same line, roll back so `parseUnquotedValue()`
+    // preserves the whole phrase instead of failing on `and more`.
+    if (isOutermost && closed && this.peek() !== ";") {
+      const afterClose = this.position;
+      const sep = this.skipIgnorable(true);
+      const after = this.peek();
+      const validBoundary =
+        sep.sawNewline ||
+        after === undefined ||
+        after === "," ||
+        after === "}" ||
+        after === "]" ||
+        after === ";" ||
+        isQuote(after) ||
+        this.looksLikeObjectKeyAt(this.position);
+      if (!validBoundary && isPlainUnquotedCallSpan(this.input, checkpoint, afterClose)) {
+        this.position = checkpoint;
+        return null;
+      }
+      this.position = afterClose;
+    }
+
     if (this.peek() === ";") this.position++;
-    return value;
+
+    if (args.length === 0) {
+      if (calleeName === "dict") return "{}";
+      if (
+        calleeName === "list" ||
+        calleeName === "set" ||
+        calleeName === "tuple" ||
+        calleeName === "frozenset"
+      ) {
+        return "[]";
+      }
+      return "null";
+    }
+    return args.length === 1 ? args[0]! : `[${args.join(",")}]`;
   }
 
   private tryParseRegularExpression(): string | null {
@@ -843,7 +1122,7 @@ class JsonRepairParser {
       next !== undefined &&
       !isWhitespace(next) &&
       !",}]".includes(next) &&
-      !(this.functionCallDepth > 0 && next === ")")
+      !(this.parenDepth > 0 && next === ")")
     ) {
       return null;
     }
@@ -862,7 +1141,10 @@ class JsonRepairParser {
     return true;
   }
 
-  private skipIgnorable(): { sawNewline: boolean } {
+  private skipIgnorable(
+    allowHashComment = false,
+    requireHashSpace = false,
+  ): { sawNewline: boolean } {
     let sawNewline = false;
     while (!this.atEnd()) {
       const char = this.peek();
@@ -885,6 +1167,21 @@ class JsonRepairParser {
         }
         if (!this.atEnd()) this.position += 2;
         continue;
+      }
+      if (allowHashComment && char === "#") {
+        const afterHash = this.peek(1);
+        if (
+          !requireHashSpace ||
+          afterHash === undefined ||
+          afterHash === " " ||
+          afterHash === "\t" ||
+          afterHash === "\n" ||
+          afterHash === "\r"
+        ) {
+          this.position++;
+          while (!this.atEnd() && this.peek() !== "\n" && this.peek() !== "\r") this.position++;
+          continue;
+        }
       }
       break;
     }
@@ -914,6 +1211,7 @@ class JsonRepairParser {
       isQuote(char) ||
       (isDigit(char) && !this.bareTokenRunsIntoQuote(next)) ||
       (canOmitComma && this.canStartValueAt(next) && !this.bareTokenRunsIntoQuote(next)) ||
+      this.isInlineHashCommentAt(next, canOmitComma) ||
       this.isKeywordAt(next) ||
       this.looksLikeObjectKeyAt(next);
     if (this.significantIndices !== undefined || this.boundaryScanWork > 256) {
@@ -921,6 +1219,29 @@ class JsonRepairParser {
       this.closingBoundaryCache.set(cacheKey, result);
     }
     return result;
+  }
+
+  private isInlineHashCommentAt(index: number, canOmitComma: boolean): boolean {
+    if (!canOmitComma || this.input[index] !== "#") return false;
+    const next = this.input[index + 1];
+    if (next !== undefined && next !== " " && next !== "\t" && next !== "\n" && next !== "\r") {
+      return false;
+    }
+    // Only treat `# ...` as a trailing comment if no quote appears before EOL,
+    // so `"use "foo" # bar"` keeps its unescaped inner quote.
+    for (let i = index + 1; i < this.input.length; i++) {
+      const ch = this.input[i];
+      if (ch === "\n" || ch === "\r") {
+        this.boundaryScanWork += i - index;
+        return true;
+      }
+      if (isQuote(ch)) {
+        this.boundaryScanWork += i - index;
+        return false;
+      }
+    }
+    this.boundaryScanWork += this.input.length - index;
+    return true;
   }
 
   /**
@@ -931,7 +1252,13 @@ class JsonRepairParser {
    * first quote, so successive calls cover disjoint ranges.
    */
   private bareTokenRunsIntoQuote(start: number): boolean {
-    if (!isIdentifierStart(this.input[start]) && !isDigit(this.input[start])) return false;
+    if (
+      !isUnicodeWordStart(this.input[start]) &&
+      !isDigit(this.input[start]) &&
+      !this.startsSignedOrDecimalNumberAt(start)
+    ) {
+      return false;
+    }
     for (let index = start + 1; index < this.input.length; index++) {
       const char = this.input[index];
       if (char === undefined || ",:[]{}\n\r".includes(char)) {
@@ -957,14 +1284,14 @@ class JsonRepairParser {
   }
 
   private looksLikeObjectKeyAt(start: number): boolean {
-    if (!isIdentifierStart(this.input[start])) return false;
+    if (!isUnicodeWordStart(this.input[start])) return false;
     for (let index = start + 1; index < this.input.length; index++) {
       const char = this.input[index];
       if (char === ":") {
         this.boundaryScanWork += index - start;
         return true;
       }
-      if (isIdentifierPart(char) || char === "-" || isWhitespace(char)) continue;
+      if (isUnicodeWordPart(char) || char === "-" || isWhitespace(char)) continue;
       this.boundaryScanWork += index - start;
       return false;
     }
@@ -1050,13 +1377,36 @@ class JsonRepairParser {
         char === "-" ||
         isQuote(char) ||
         isDigit(char) ||
-        isIdentifierStart(char))
+        isUnicodeWordStart(char))
     );
+  }
+
+  private isValueBoundaryAt(index: number): boolean {
+    const char = this.input[index];
+    if (char === undefined) return true;
+    if (isWhitespace(char) || ",[]{}".includes(char)) return true;
+    if (this.parenDepth > 0 && char === ")") return true;
+    if (char === "/" && (this.input[index + 1] === "/" || this.input[index + 1] === "*")) {
+      return true;
+    }
+    return false;
+  }
+
+  private startsSignedOrDecimalNumberAt(index: number): boolean {
+    const ch = this.input[index];
+    if (ch === ".") return isDigit(this.input[index + 1]);
+    if (ch === "+") {
+      const next = this.input[index + 1];
+      return isDigit(next) || (next === "." && isDigit(this.input[index + 2]));
+    }
+    return false;
   }
 
   private canStartValueAt(index: number): boolean {
     return (
-      this.canStartValue(this.input[index]) || isQuote(matchHtmlEntity(this.input, index)?.char)
+      this.canStartValue(this.input[index]) ||
+      this.startsSignedOrDecimalNumberAt(index) ||
+      isQuote(matchHtmlEntity(this.input, index)?.char)
     );
   }
 
@@ -1079,6 +1429,14 @@ class JsonRepairParser {
   private syntaxError(message: string): SyntaxError {
     return new SyntaxError(`${message} at position ${this.position}`);
   }
+}
+
+function isPlainUnquotedCallSpan(input: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const ch = input[i];
+    if (ch === undefined || isQuote(ch) || ",{}[]\n\r".includes(ch)) return false;
+  }
+  return true;
 }
 
 function isContainer(repaired: string): boolean {
@@ -1108,8 +1466,17 @@ function isIdentifierPart(char: string | undefined): boolean {
   return isIdentifierStart(char) || isDigit(char);
 }
 
-function isValueBoundary(char: string): boolean {
-  return isWhitespace(char) || ",[]{}:/+()".includes(char);
+function isUnicodeWordStart(char: string | undefined): boolean {
+  return (
+    isIdentifierStart(char) ||
+    (char !== undefined && char >= "\u0080" && isWordCharacter(char) && !isDigit(char))
+  );
+}
+
+function isUnicodeWordPart(char: string | undefined): boolean {
+  return (
+    isIdentifierPart(char) || (char !== undefined && char >= "\u0080" && isWordCharacter(char))
+  );
 }
 
 function isWhitespace(char: string | undefined): boolean {
@@ -1193,8 +1560,15 @@ function unwrapMarkdownCodeFence(input: string): string {
   while (value[fenceLen] === fenceChar) fenceLen++;
   const closingFence = value.lastIndexOf(fenceChar.repeat(fenceLen));
   const contentEnd = closingFence > 0 ? closingFence : value.length;
-  let contentStart = fenceLen;
-  while (isIdentifierPart(value[contentStart]) || value[contentStart] === "-") contentStart++;
-  while (isWhitespace(value[contentStart])) contentStart++;
+  const newline = value.indexOf("\n", fenceLen);
+  let contentStart: number;
+  if (newline !== -1 && newline < contentEnd) {
+    contentStart = newline + 1;
+  } else {
+    contentStart = fenceLen;
+    while (isWhitespace(value[contentStart])) contentStart++;
+    while (isIdentifierPart(value[contentStart]) || value[contentStart] === "-") contentStart++;
+    while (isWhitespace(value[contentStart])) contentStart++;
+  }
   return value.slice(contentStart, contentEnd).trim();
 }
